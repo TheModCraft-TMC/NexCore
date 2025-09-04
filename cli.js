@@ -80,10 +80,14 @@ function build() {
 
     console.log("🧹 Cleaning old NGINX assets...");
     run("rm -rf /usr/share/nginx/html/*");
-    console.log("📤 Copying static assets to NGINX");
+    // Copy public folder (images, index.html, etc.)
+    console.log("📤 Copying public assets to NGINX");
     run("cp -r public/* /usr/share/nginx/html/ || true");
+    // Copy Next.js static assets correctly
+    console.log("📤 Copying Next.js static assets to NGINX");
     run("mkdir -p /usr/share/nginx/html/_next");
-    run("cp -r .next/* /usr/share/nginx/html/_next/ || true");
+    run("cp -r build/static/* /usr/share/nginx/html/_next/ || true");
+
 }
 
 function serve() {
