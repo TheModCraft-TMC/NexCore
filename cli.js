@@ -20,7 +20,7 @@ function detectPackageManager() {
 }
 
 function cloneOrUpdateRepo() {
-    const { GITHUB_URL, GITHUB_TOKEN } = process.env;
+    const { GITHUB_URL, GITHUB_TOKEN, GITHUB_BRANCH = "main" } = process.env;
     if (!GITHUB_URL || !GITHUB_TOKEN) {
         console.error("❌ ERROR: GITHUB_URL and GITHUB_TOKEN must be set!");
         process.exit(1);
@@ -28,12 +28,12 @@ function cloneOrUpdateRepo() {
 
     if (!fs.existsSync(REPO_PATH)) {
         console.log(`📥 Cloning repository into ${REPO_PATH}`);
-        run(`git clone https://oauth2:${GITHUB_TOKEN}@${GITHUB_URL.replace("https://", "")} ${REPO_PATH}`);
+        run(`git clone --branch ${GITHUB_BRANCH} https://oauth2:${GITHUB_TOKEN}@${GITHUB_URL.replace("https://", "")} ${REPO_PATH}`);
     } else {
-        console.log("📂 Repo exists, updating...");
+        console.log("📂 Repo exists, pulling latest changes...");
         process.chdir(REPO_PATH);
         run("git fetch --all");
-        run("git reset --hard origin/main"); // adjust branch if needed
+        run(`git reset --hard origin/${GITHUB_BRANCH}`);
         run("git clean -fd");
     }
 }
@@ -54,7 +54,6 @@ function installDependencies(pkgManager) {
             break;
     }
 }
-
 function buildProject(pkgManager) {
     console.log(`🏗️ Building Next.js project using ${pkgManager}`);
     switch (pkgManager) {
@@ -63,7 +62,7 @@ function buildProject(pkgManager) {
             break;
         case "yarn":
             run("yarn build");
-            break;
+        break;
         case "npm":
         default:
             run("npm run build");
@@ -79,29 +78,66 @@ function build() {
     installDependencies(pkgManager);
     buildProject(pkgManager);
 
-    console.log("📤 Copying static assets to NGINX");
+    console.log("🧹 Cleaning old NGINX assets...");
     run("rm -rf /usr/share/nginx/html/*");
+    console.log("📤 Copying static assets to NGINX");
     run("cp -r public/* /usr/share/nginx/html/ || true");
     run("mkdir -p /usr/share/nginx/html/_next");
     run("cp -r .next/* /usr/share/nginx/html/_next/ || true");
 }
 
 function serve() {
-    process.chdir(REPO_PATH);
+    console.log("🚀 Starting NGINX and Next.js server...");
 
-    console.log("🚀 Starting services...");
-    const nginx = spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit" });
     const pkgManager = detectPackageManager();
-    const next = spawn(pkgManager, pkgManager === "npm" ? ["start"] : ["start"], { stdio: "inherit" });
+    const next = spawn(pkgManager, pkgManager === "npm" ? ["run", "start"] : ["start"], {
+        stdio: "inherit",
+        cwd: REPO_PATH
+    });
 
-    nginx.on("exit", code => process.exit(code));
+    const nginx = spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit" });
+
     next.on("exit", code => process.exit(code));
+    nginx.on("exit", code => process.exit(code));
 }
+
 
 function deploy() {
     build();
     serve();
+
+    setTimeout(() => printLastNginxRequests(30), 5000);
 }
+
+
+function watchRepo(interval = 60) { // check every 60s
+    setInterval(() => {
+        console.log("🔄 Checking for updates...");
+        try {
+            process.chdir(REPO_PATH);
+            run("git fetch");
+            const local = execSync("git rev-parse HEAD").toString().trim();
+            const remote = execSync("git rev-parse origin/main").toString().trim();
+            if (local !== remote) {
+                console.log("⚡ New commit detected, redeploying...");
+                deploy();
+            }
+        } catch (err) {
+            console.error("❌ Error while watching repo:", err.message);
+        }
+    }, interval * 1000);
+}
+
+function printLastNginxRequests(lines = 30) {
+    const logFile = "/var/log/nginx/access.log"; // adjust if needed
+    try {
+        const output = execSync(`tail -n ${lines} ${logFile}`, { encoding: "utf-8" });
+        console.log("📄 Last Nginx requests:\n" + output);
+    } catch (err) {
+        console.error("❌ Failed to read Nginx access log:", err.message);
+    }
+}
+
 
 switch (args[0]) {
     case "build":
@@ -111,7 +147,12 @@ switch (args[0]) {
         serve();
         break;
     case "deploy":
-    default:
         deploy();
         break;
+    case "watch":
+    default:
+        deploy();
+        watchRepo(60); // check every 60s
+        break;
+
 }
