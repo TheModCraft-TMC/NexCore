@@ -10,6 +10,7 @@ function run(cmd, options = {}) {
 }
 
 const REPO_PATH = "/app/repo";
+let nextProcess = null
 
 function detectPackageManager() {
     if (fs.existsSync(`${REPO_PATH}/pnpm-lock.yaml`)) return "pnpm";
@@ -42,7 +43,7 @@ function installDependencies(pkgManager) {
     console.log(`📦 Installing dependencies using ${pkgManager}`);
     switch (pkgManager) {
         case "pnpm":
-            if (fs.existsSync(`${REPO_PATH}/package-lock.json`)) run("pnpm import"); // convert npm lock if exists
+            if (fs.existsSync(`${REPO_PATH}/package-lock.json`)) run("pnpm import");
             run("pnpm install --frozen-lockfile");
             break;
         case "yarn":
@@ -54,6 +55,7 @@ function installDependencies(pkgManager) {
             break;
     }
 }
+
 function buildProject(pkgManager) {
     console.log(`🏗️ Building Next.js project using ${pkgManager}`);
     switch (pkgManager) {
@@ -62,7 +64,7 @@ function buildProject(pkgManager) {
             break;
         case "yarn":
             run("yarn build");
-        break;
+            break;
         case "npm":
         default:
             run("npm run build");
@@ -70,8 +72,9 @@ function buildProject(pkgManager) {
     }
 }
 
-function build() {
+function deployBuild() {
     cloneOrUpdateRepo();
+
     process.chdir(REPO_PATH);
 
     const pkgManager = detectPackageManager();
@@ -88,33 +91,31 @@ function build() {
     run("mkdir -p /usr/share/nginx/html/_next");
     run("cp -r build/static/* /usr/share/nginx/html/_next/ || true");
 
-}
+    console.log("🔄 Reloading NGINX...");
+    try {
+        run("nginx -s reload");
+    } catch (err) {
+        console.warn("⚠️ Failed to reload NGINX, it might not be running yet");
+    }
 
-function serve() {
-    console.log("🚀 Starting NGINX and Next.js server...");
-
-    const pkgManager = detectPackageManager();
-    const next = spawn(pkgManager, pkgManager === "npm" ? ["run", "start"] : ["start"], {
+    console.log("🔄 Restarting Next.js...");
+    if (nextProcess) nextProcess.kill();
+    nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
         stdio: "inherit",
         cwd: REPO_PATH
     });
-
-    const nginx = spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit" });
-
-    next.on("exit", code => process.exit(code));
-    nginx.on("exit", code => process.exit(code));
 }
 
-
-function deploy() {
-    build();
-    serve();
-
-    setTimeout(() => printLastNginxRequests(30), 5000);
+function initialServe() {
+    console.log("🚀 Starting servers...");
+    nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
+        stdio: "inherit",
+        cwd: REPO_PATH
+    });
+    spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit" });
 }
 
-
-function watchRepo(interval = 60) { // check every 60s
+function watchRepo(interval = 60) {
     setInterval(() => {
         console.log("🔄 Checking for updates...");
         try {
@@ -123,8 +124,8 @@ function watchRepo(interval = 60) { // check every 60s
             const local = execSync("git rev-parse HEAD").toString().trim();
             const remote = execSync("git rev-parse origin/main").toString().trim();
             if (local !== remote) {
-                console.log("⚡ New commit detected, redeploying...");
-                deploy();
+                console.log("⚡ New commit detected, rebuilding...");
+                deployBuild();
             }
         } catch (err) {
             console.error("❌ Error while watching repo:", err.message);
@@ -132,31 +133,17 @@ function watchRepo(interval = 60) { // check every 60s
     }, interval * 1000);
 }
 
-function printLastNginxRequests(lines = 30) {
-    const logFile = "/var/log/nginx/access.log"; // adjust if needed
-    try {
-        const output = execSync(`tail -n ${lines} ${logFile}`, { encoding: "utf-8" });
-        console.log("📄 Last Nginx requests:\n" + output);
-    } catch (err) {
-        console.error("❌ Failed to read Nginx access log:", err.message);
-    }
-}
-
-
 switch (args[0]) {
     case "build":
-        build();
+        deployBuild();
         break;
     case "serve":
-        serve();
-        break;
-    case "deploy":
-        deploy();
+        initialServe();
         break;
     case "watch":
     default:
-        deploy();
-        watchRepo(60); // check every 60s
+        initialServe();
+        deployBuild();// initial build & serve
+        watchRepo(60);      // then watch repo
         break;
-
 }
