@@ -99,11 +99,17 @@ function deployBuild() {
     }
 
     console.log("🔄 Restarting Next.js...");
-    if (nextProcess) nextProcess.kill();
-    nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
-        stdio: "inherit",
-        cwd: REPO_PATH
-    });
+    if (nextProcess != null) {
+        console.log("Stoping current Next.js Process" + nextProcess);
+        nextProcess.abort();
+        nextProcess = null;
+    }
+    if (nextProcess == null) {
+        nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
+            stdio: "inherit",
+            cwd: REPO_PATH
+        });
+    }
 }
 
 function initialServe() {
