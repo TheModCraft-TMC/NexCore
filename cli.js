@@ -3,15 +3,14 @@ import { execSync, spawn } from "child_process";
 import fs from "fs";
 
 const args = process.argv.slice(2);
-const REPO_PATH = "/app/repo";
-
-let nextProcess = null;
-let nginxProcess = null;
 
 function run(cmd, options = {}) {
     console.log(`👉 Running: ${cmd}`);
     execSync(cmd, { stdio: "inherit", ...options });
 }
+
+const REPO_PATH = "/app/repo";
+let nextProcess = null
 
 function detectPackageManager() {
     if (fs.existsSync(`${REPO_PATH}/pnpm-lock.yaml`)) return "pnpm";
@@ -30,12 +29,7 @@ function cloneOrUpdateRepo() {
 
     if (!fs.existsSync(REPO_PATH)) {
         console.log(`📥 Cloning repository into ${REPO_PATH}`);
-        run(
-            `git clone --branch ${GITHUB_BRANCH} https://oauth2:${GITHUB_TOKEN}@${GITHUB_URL.replace(
-                "https://",
-                ""
-            )} ${REPO_PATH}`
-        );
+        run(`git clone --branch ${GITHUB_BRANCH} https://oauth2:${GITHUB_TOKEN}@${GITHUB_URL.replace("https://", "")} ${REPO_PATH}`);
     } else {
         console.log("📂 Repo exists, pulling latest changes...");
         process.chdir(REPO_PATH);
@@ -49,7 +43,7 @@ function installDependencies(pkgManager) {
     console.log(`📦 Installing dependencies using ${pkgManager}`);
     switch (pkgManager) {
         case "pnpm":
-            if (fs.existsSync(`${REPO_PATH}/package-lock.json`)) run("pnpm import"); // convert npm lock if exists
+            if (fs.existsSync(`${REPO_PATH}/package-lock.json`)) run("pnpm import");
             run("pnpm install --frozen-lockfile");
             break;
         case "yarn":
@@ -78,8 +72,9 @@ function buildProject(pkgManager) {
     }
 }
 
-function build() {
+function deployBuild() {
     cloneOrUpdateRepo();
+
     process.chdir(REPO_PATH);
 
     const pkgManager = detectPackageManager();
@@ -88,58 +83,53 @@ function build() {
 
     console.log("🧹 Cleaning old NGINX assets...");
     run("rm -rf /usr/share/nginx/html/*");
-
-    console.log("📤 Copying static assets to NGINX");
+    // Copy public folder (images, index.html, etc.)
+    console.log("📤 Copying public assets to NGINX");
     run("cp -r public/* /usr/share/nginx/html/ || true");
-
-    console.log("📤 Copying Next.js _next assets to NGINX");
+    // Copy Next.js static assets correctly
+    console.log("📤 Copying Next.js static assets to NGINX");
     run("mkdir -p /usr/share/nginx/html/_next");
-    run("cp -r .next/* /usr/share/nginx/html/_next/ || true");
-}
+    run("cp -r build/static/* /usr/share/nginx/html/_next/ || true");
 
-function startNext() {
-    if (nextProcess) {
-        console.log("Next.js is already running, restarting...");
-        nextProcess.kill();
+    console.log("🔄 Reloading NGINX...");
+    try {
+        run("nginx -s reload");
+    } catch (err) {
+        console.warn("⚠️ Failed to reload NGINX, it might not be running yet");
     }
 
-    const pkgManager = detectPackageManager();
-    nextProcess = spawn(pkgManager, pkgManager === "npm" ? ["run", "start"] : ["start"], {
-        stdio: "inherit",
-        cwd: REPO_PATH
-    });
-
-    nextProcess.on("exit", (code) => {
-        console.log(`Next.js exited with code ${code}`);
+    console.log("🔄 Restarting Next.js...");
+    if (nextProcess != null) {
+        console.log("Stoping current Next.js Process" + nextProcess);
+        nextProcess.kill(-nextProcess.pid, "SIGTERM")
         nextProcess = null;
-    });
-}
-
-function startNginx() {
-    if (!nginxProcess) {
-        nginxProcess = spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit", detached: true });
-        nginxProcess.unref(); // let Node continue
-        console.log("NGINX started");
-    } else {
-        console.log("NGINX already running");
+    }
+    if (nextProcess == null) {
+        nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
+            stdio: "inherit",
+            cwd: REPO_PATH,
+            detached: true,
+        });
+        console.log("NextJS restarted Successfully")
+        console.log("🔄 Reloading Nginx...");
+        spawn("nginx", ["-s", "reload"], { stdio: "inherit" });
     }
 }
 
-function serve() {
-    console.log("🚀 Starting servers...");
-
-    startNginx();
-    startNext();
-}
-
-function restartNext() {
-    console.log("🔄 Restarting Next.js server...");
-    startNext();
-}
-
-function deploy() {
-    build();
-    serve();
+function initialServe() {
+    try {
+        if (isDirEmpty(REPO_PATH)) {
+            console.log("🚀 Starting servers...");
+            nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
+                stdio: "inherit",
+                cwd: REPO_PATH,
+                detached: true,
+            });
+            spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit" });
+        }
+    }catch (e){
+        throw e;
+    }
 }
 
 function watchRepo(interval = 60) {
@@ -151,9 +141,8 @@ function watchRepo(interval = 60) {
             const local = execSync("git rev-parse HEAD").toString().trim();
             const remote = execSync("git rev-parse origin/main").toString().trim();
             if (local !== remote) {
-                console.log("⚡ New commit detected, redeploying...");
-                build();
-                restartNext();
+                console.log("⚡ New commit detected, rebuilding...");
+                deployBuild();
             }
         } catch (err) {
             console.error("❌ Error while watching repo:", err.message);
@@ -161,19 +150,27 @@ function watchRepo(interval = 60) {
     }, interval * 1000);
 }
 
+function isDirEmpty(dirname) {
+    try {
+        const files = fs.readdirSync(dirname);
+        return files.length === 0;
+    } catch (err) {
+        console.error("Error reading directory:", err);
+        return false;  // Return false if an error occurs
+    }
+}
+
 switch (args[0]) {
     case "build":
-        build();
+        deployBuild();
         break;
     case "serve":
-        serve();
-        break;
-    case "deploy":
-        deploy();
+        initialServe();
         break;
     case "watch":
     default:
-        deploy();
-        watchRepo(60); // check every 60s
+        initialServe();
+        deployBuild();// initial build & serve
+        watchRepo(60);      // then watch repo
         break;
 }
