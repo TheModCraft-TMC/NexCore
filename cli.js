@@ -101,24 +101,35 @@ function deployBuild() {
     console.log("🔄 Restarting Next.js...");
     if (nextProcess != null) {
         console.log("Stoping current Next.js Process" + nextProcess);
-        nextProcess.abort();
+        nextProcess.kill(-nextProcess.pid, "SIGTERM")
         nextProcess = null;
     }
     if (nextProcess == null) {
         nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
             stdio: "inherit",
-            cwd: REPO_PATH
+            cwd: REPO_PATH,
+            detached: true,
         });
+        console.log("NextJS restarted Successfully")
+        console.log("🔄 Reloading Nginx...");
+        spawn("nginx", ["-s", "reload"], { stdio: "inherit" });
     }
 }
 
 function initialServe() {
-    console.log("🚀 Starting servers...");
-    nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
-        stdio: "inherit",
-        cwd: REPO_PATH
-    });
-    spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit" });
+    try {
+        if (isDirEmpty(REPO_PATH)) {
+            console.log("🚀 Starting servers...");
+            nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
+                stdio: "inherit",
+                cwd: REPO_PATH,
+                detached: true,
+            });
+            spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit" });
+        }
+    }catch (e){
+        throw e;
+    }
 }
 
 function watchRepo(interval = 60) {
@@ -137,6 +148,16 @@ function watchRepo(interval = 60) {
             console.error("❌ Error while watching repo:", err.message);
         }
     }, interval * 1000);
+}
+
+function isDirEmpty(dirname) {
+    try {
+        const files = fs.readdirSync(dirname);
+        return files.length === 0;
+    } catch (err) {
+        console.error("Error reading directory:", err);
+        return false;  // Return false if an error occurs
+    }
 }
 
 switch (args[0]) {
