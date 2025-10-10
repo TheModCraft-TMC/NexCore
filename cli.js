@@ -3,6 +3,7 @@ import { execSync, spawn } from "child_process";
 import fs from "fs";
 
 const args = process.argv.slice(2);
+const debugMode = process.env || false;
 
 function run(cmd, options = {}) {
     console.log(`👉 Running: ${cmd}`);
@@ -91,28 +92,30 @@ function deployBuild() {
     run("mkdir -p /usr/share/nginx/html/_next");
     run("cp -r build/static/* /usr/share/nginx/html/_next/ || true");
 
-    console.log("🔄 Reloading NGINX...");
-    try {
-        run("nginx -s reload");
-    } catch (err) {
-        console.warn("⚠️ Failed to reload NGINX, it might not be running yet");
-    }
 
     console.log("🔄 Restarting Next.js...");
     if (nextProcess != null) {
-        console.log("Stoping current Next.js Process" + nextProcess);
+        console.log("☠️ Stoping current Next.js Process" + nextProcess);
         nextProcess.kill(-nextProcess.pid, "SIGTERM")
         nextProcess = null;
     }
     if (nextProcess == null) {
-        nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
-            stdio: "inherit",
-            cwd: REPO_PATH,
-            detached: true,
-        });
-        console.log("NextJS restarted Successfully")
-        console.log("🔄 Reloading Nginx...");
-        spawn("nginx", ["-s", "reload"], { stdio: "inherit" });
+        try {
+            nextProcess = spawn(detectPackageManager(), detectPackageManager() === "npm" ? ["run", "start"] : ["start"], {
+                stdio: "inherit",
+                cwd: REPO_PATH,
+                detached: true,
+            });
+            console.log("NextJS restarted Successfully")
+        }catch(err) {
+            console.warn(`⚠️ Failed to start NextJS ${debugMode ? `${err.message}` : ""}`);
+        }
+        try {
+            console.log("🔄 Reloading Nginx...");
+            spawn("nginx", ["-s", "reload"], {stdio: "inherit"});
+        }catch(err) {
+            console.warn(`⚠️ Failed to reload NGINX, it might not be running yet ${debugMode ? `${err.message}` : ""}`);
+        }
     }
 }
 
