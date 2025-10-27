@@ -12,6 +12,7 @@ function run(cmd, options = {}) {
 
 const REPO_PATH = "/app/repo";
 let nextProcess = null
+let nginxProcess = null
 
 function detectPackageManager() {
     if (fs.existsSync(`${REPO_PATH}/pnpm-lock.yaml`)) return "pnpm";
@@ -82,17 +83,6 @@ function deployBuild() {
     installDependencies(pkgManager);
     buildProject(pkgManager);
 
-    console.log("🧹 Cleaning old NGINX assets...");
-    run("rm -rf /usr/share/nginx/html/*");
-    // Copy public folder (images, index.html, etc.)
-    console.log("📤 Copying public assets to NGINX");
-    run("cp -r public/* /usr/share/nginx/html/ || true");
-    // Copy Next.js static assets correctly
-    console.log("📤 Copying Next.js static assets to NGINX");
-    run("mkdir -p /usr/share/nginx/html/_next");
-    run("cp -r build/static/* /usr/share/nginx/html/_next/ || true");
-
-
     console.log("🔄 Restarting Next.js...");
     if (nextProcess != null) {
         console.log("☠️ Stoping current Next.js Process" + nextProcess);
@@ -107,14 +97,63 @@ function deployBuild() {
                 detached: true,
             });
             console.log("NextJS restarted Successfully")
-        }catch(err) {
+        } catch (err) {
             console.warn(`⚠️ Failed to start NextJS ${debugMode ? `${err.message}` : ""}`);
         }
+    }
+    if (nginxProcess == null) {
         try {
+            console.log("🧹 Cleaning old NGINX assets...");
+            run("rm -rf /usr/share/nginx/html/*");
+            // Copy public folder (images, index.html, etc.)
+            console.log("📤 Copying public assets to NGINX");
+            run("cp -r public/* /usr/share/nginx/html/ || true");
+            // Copy Next.js static assets correctly
+            console.log("📤 Copying Next.js static assets to NGINX");
+            run("mkdir -p /usr/share/nginx/html/_next");
+            run("cp -r build/static/* /usr/share/nginx/html/_next/ || true");
+            console.log("Nginx started Successfully");
+            nginxProcess = spawn("nginx", ["-g", "daemon off;"], {stdio: "inherit", detached: true});
+        } catch (err) {
+            console.warn("Nginx failed to start");
+        }
+    }else {
+        try {
+            console.log("🔄 Restarting Nginx...");
+            try {
+                nginxProcess.kill(-nextProcess.pid, "SIGTERM")
+                nginxProcess = null;
+                console.log("Nginx stopped Successfully");
+            }catch (e){
+                console.error("Failed to stop Nginx");
+            }
+            try{
+                console.log("🧹 Cleaning old NGINX assets...");
+                run("rm -rf /usr/share/nginx/html/*");
+                run("rm -rf /var/cache/nginx")
+                // Copy public folder (images, index.html, etc.)
+                console.log("📤 Copying public assets to NGINX");
+                run("cp -r public/* /usr/share/nginx/html/ || true");
+                // Copy Next.js static assets correctly
+                console.log("📤 Copying Next.js static assets to NGINX");
+                run("mkdir -p /usr/share/nginx/html/_next");
+                run("cp -r build/static/* /usr/share/nginx/html/_next/ || true");
+            } catch (e){
+                console.error("Failed to clean Nginx");
+            }
+            try{
+                if (nginxProcess == null) {
+                    console.log("Starting Nginx...");
+                    nginxProcess = spawn("nginx", ["-g", "daemon off;"], {stdio: "inherit", detached: true});
+                    console.log("Nginx started Successfully");
+                }
+            }catch (e){
+                console.error("Nginx failed to start");
+            }
             console.log("🔄 Reloading Nginx...");
             spawn("nginx", ["-s", "reload"], {stdio: "inherit"});
         }catch(err) {
-            console.warn(`⚠️ Failed to reload NGINX, it might not be running yet ${debugMode ? `${err.message}` : ""}`);
+            console.warn(`⚠️ Failed to restart NGINX, it might not be running yet ${debugMode ? `${err.message}` : ""}`);
         }
     }
 }
@@ -128,10 +167,10 @@ function initialServe() {
                 cwd: REPO_PATH,
                 detached: true,
             });
-            spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit" });
+            nginxProcess = spawn("nginx", ["-g", "daemon off;"], { stdio: "inherit",detached: true });
         }
     }catch (e){
-        throw e;
+        console.log("No repo is Currently downloaded");
     }
 }
 
@@ -158,8 +197,8 @@ function isDirEmpty(dirname) {
         const files = fs.readdirSync(dirname);
         return files.length === 0;
     } catch (err) {
-        console.error("Error reading directory:", err);
-        return false;  // Return false if an error occurs
+        console.error("Error reading directory:");
+        return false;
     }
 }
 
