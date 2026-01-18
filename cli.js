@@ -43,6 +43,7 @@ function cloneOrUpdateRepo() {
 
 function installDependencies(pkgManager) {
     console.log(`📦 Installing dependencies using ${pkgManager}`);
+    run("npm config set registry https://registry.npmjs.org/");
     switch (pkgManager) {
         case "pnpm":
             if (fs.existsSync(`${REPO_PATH}/package-lock.json`)) run("pnpm import");
