@@ -17,6 +17,8 @@ WORKDIR /app
 COPY cli.js /usr/local/bin/nextcli
 RUN dos2unix /usr/local/bin/nextcli && chmod +x /usr/local/bin/nextcli
 
+COPY ./presets /app/presets
+
 # Copy NGINX configuration
 COPY nginx.conf /etc/nginx/sites-available/default
 RUN ln -sf /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default

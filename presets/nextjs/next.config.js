@@ -1,10 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-    reactStrictMode: true,
-    swcMinify: true,
-    output: "export",
-    trailingSlash: true,
-    images: { unoptimized: true }
+    distDir: "dist", // This is the key for your Turbo automation
+    trailingSlash: true
 };
 
 export default nextConfig;
