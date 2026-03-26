@@ -14,14 +14,13 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 
 # Copy CLI and fix line endings
-COPY cli.js /usr/local/bin/nextcli
-RUN dos2unix /usr/local/bin/nextcli && chmod +x /usr/local/bin/nextcli
+COPY cli/ /app/cli/
+RUN find /app/cli -type f -exec dos2unix {} + && chmod +x /app/cli/index.js
+RUN ln -s /app/cli/index.js /usr/local/bin/nextcli
 
 COPY ./presets /app/presets
 
-# Copy NGINX configuration
-COPY nginx.conf /etc/nginx/sites-available/default
-RUN ln -sf /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default
+# NGINX config is generated at runtime by the CLI based on detected framework
 
 EXPOSE 80
 
