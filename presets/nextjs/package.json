@@ -1,0 +1,9 @@
+{
+  "name": "nexcore-nextjs",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "build:nexcore": "next build",
+    "start": "next start"
+  }
+}

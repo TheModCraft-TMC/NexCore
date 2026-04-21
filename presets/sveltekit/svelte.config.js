@@ -1,6 +1,9 @@
-import adapter from "@sveltejs/adapter-static";
+import adapter from '@sveltejs/adapter-auto';
+import { vitePreprocess } from '@sveltejs/kit/vite';
 
-export default {
+/** @type {import('@sveltejs/kit').Config} */
+const config = {
+    preprocess: vitePreprocess(),
     kit: {
         adapter: adapter({
             pages: "dist",  // Changed from "build" to "dist"
@@ -9,3 +12,4 @@ export default {
         })
     }
 };
+export default config;

@@ -1,0 +1,9 @@
+{
+  "name": "nexcore-sveltekit",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "build:nexcore": "vite build",
+    "preview": "vite preview"
+  }
+}

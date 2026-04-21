@@ -1,0 +1,9 @@
+{
+  "name": "nexcore-vue",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:nexcore": "vite build",
+    "preview": "vite preview"
+  }
+}

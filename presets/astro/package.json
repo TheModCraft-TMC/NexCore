@@ -1,0 +1,9 @@
+{
+  "name": "nexcore-astro",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "build:nexcore": "astro build",
+    "preview": "astro preview"
+  }
+}
