@@ -1,0 +1,10 @@
+{
+  "name": "nexcore-angular",
+  "type": "module",
+  "packageManager": "npm@9.8.0",
+  "scripts": {
+    "dev": "ng serve",
+    "build": "ng build",
+    "build:nexcore": "ng build"
+  }
+}

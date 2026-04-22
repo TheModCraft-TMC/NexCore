@@ -1,0 +1,11 @@
+{
+  "name": "nexcore-nuxt",
+  "type": "module",
+  "packageManager": "npm@9.8.0",
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt build",
+    "build:nexcore": "nuxt build",
+    "preview": "nuxt preview"
+  }
+}

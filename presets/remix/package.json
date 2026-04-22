@@ -1,0 +1,11 @@
+{
+  "name": "nexcore-remix",
+  "type": "module",
+  "packageManager": "npm@9.8.0",
+  "scripts": {
+    "dev": "remix dev",
+    "build": "remix build",
+    "build:nexcore": "remix build",
+    "start": "remix-serve build/server/index.js"
+  }
+}
