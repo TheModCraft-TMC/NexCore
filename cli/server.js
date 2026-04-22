@@ -1,6 +1,7 @@
 import { spawn } from "child_process";
 import fs         from "fs";
 import path       from "path";
+import net        from "net";
 import { REPO_PATH, OUTPUT_DIR, PRESETS_DIR, FRAMEWORK_PORT, state } from "./config.js";
 import { c, section, spinner } from "./ui.js";
 
@@ -8,42 +9,57 @@ const NGINX_DIR  = new URL("./nginx", import.meta.url).pathname;
 const CACHE_DIR  = path.join(OUTPUT_DIR, "__ssr_cache__");
 
 // ─── Framework Server ─────────────────────────────────────────────────────────
-export function startFrameworkServer(fw) {
+export async function startFrameworkServer(fw) {
     if (state.frameworkProcess) {
         try { process.kill(state.frameworkProcess.pid, "SIGTERM"); } catch {}
     }
 
     const { cmd, args, env } = fw.core.server.cmd(REPO_PATH, FRAMEWORK_PORT);
-    const fullEnv = { ...process.env, ...env };
+    // Force bind to 127.0.0.1 to match Nginx proxy_pass
+    const fullEnv = { ...process.env, ...env, HOST: "127.0.0.1", HOSTNAME: "127.0.0.1" };
 
     section("⇄", "Framework Server", c.bMagenta);
-    const s = spinner("Waiting for server");
+    const s = spinner("Starting framework server");
 
     state.frameworkProcess = spawn(cmd, args, { cwd: REPO_PATH, env: fullEnv, stdio: "pipe" });
+
+    // Always log framework output in case of startup errors
+    state.frameworkProcess.stdout.on("data", d => {
+        if (process.env.DEBUG === "true") process.stdout.write(`${c.dim}[fw]${c.reset} ${d}`);
+    });
+    state.frameworkProcess.stderr.on("data", d => {
+        process.stderr.write(`${c.red}[fw]${c.reset} ${d}`);
+    });
 
     state.frameworkProcess.on("exit", (code) => {
         if (code !== 0 && code !== null)
             console.error(`\n${c.bRed}✗${c.reset}  Framework server exited with code ${code}`);
     });
 
-    return new Promise(resolve => {
+    // Wait for the port to become active
+    return new Promise((resolve) => {
         const timeout = setTimeout(() => {
-            s.stop(true, `Started (assumed) — check framework logs if 502s occur`);
+            s.stop(false, "Framework server timed out (30s)");
             resolve();
-        }, 15000);
+        }, 30000);
 
-        const onData = (data) => {
-            const line = data.toString();
-            if (line.toLowerCase().includes(fw.core.server.readyString.toLowerCase())) {
+        const checkPort = () => {
+            const socket = new net.Socket();
+            socket.setTimeout(400);
+            socket.on("connect", () => {
+                socket.destroy();
                 clearTimeout(timeout);
                 s.stop(true, `Listening on :${FRAMEWORK_PORT}`);
                 resolve();
-            }
-            if (process.env.DEBUG === "true") process.stdout.write(`[fw] ${line}`);
+            });
+            socket.on("error", () => {
+                socket.destroy();
+                setTimeout(checkPort, 500);
+            });
+            socket.connect(FRAMEWORK_PORT, "127.0.0.1");
         };
 
-        state.frameworkProcess.stdout.on("data", onData);
-        state.frameworkProcess.stderr.on("data", onData);
+        checkPort();
     });
 }
 
@@ -92,18 +108,23 @@ function prepareOpenRestyConfig() {
         fs.mkdirSync(sitesDir, { recursive: true });
     }
 
-    const mainConfPath = path.join(mainConfDir, "nginx.conf");
-    let content = fs.readFileSync(mainConfPath, "utf8");
+    const cleanMainConf = `
+worker_processes  auto;
+error_log  logs/error.log;
+events {
+    worker_connections  1024;
+}
+http {
+    include       mime.types;
+    default_type  application/octet-stream;
+    sendfile        on;
+    keepalive_timeout  65;
 
-    // Ensure our sites-enabled config is included in the main nginx.conf
-    if (!content.includes("include sites-enabled/*;")) {
-        // Insert include before the final '}' of the 'http' block
-        const httpBlockEnd = content.lastIndexOf("}");
-        if (httpBlockEnd !== -1) {
-            content = content.slice(0, httpBlockEnd) + "    include sites-enabled/*;\n" + content.slice(httpBlockEnd);
-            fs.writeFileSync(mainConfPath, content);
-        }
-    }
+    # Our framework configurations
+    include sites-enabled/*;
+}
+`;
+    fs.writeFileSync(path.join(mainConfDir, "nginx.conf"), cleanMainConf);
 }
 
 // ─── NGINX (OpenResty) ────────────────────────────────────────────────────────
@@ -120,7 +141,6 @@ export async function restartNginx(fw) {
         const sitesDir = "/usr/local/openresty/nginx/conf/sites-enabled";
         fs.writeFileSync(path.join(sitesDir, "default"), conf);
 
-        // Run OpenResty Nginx in foreground
         state.nginxProcess = spawn("/usr/local/openresty/bin/openresty", ["-g", "daemon off;"], { stdio: "inherit" });
 
         const hasDiskCache = !!fw.core.routes?.types?.ssr?.diskCache;

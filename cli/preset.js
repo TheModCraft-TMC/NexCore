@@ -17,7 +17,7 @@ function mergeConfigFile(presetFile, repoFile) {
     const original = content;
 
     const insertions = fileName.includes("next.config")
-        ? { distDir: "dist", trailingSlash: true }
+        ? { distDir: "dist", trailingSlash: true, output: "standalone" }
         : { outDir: "dist" };
 
     for (const [key, value] of Object.entries(insertions)) {
@@ -52,18 +52,14 @@ export function pushPreset(fw) {
     section("⬡", "Preset Sync", c.bBlue);
     let changed = false;
 
-    // Files that stay inside the deployment container and should NEVER be 
-    // pushed to the user's repository.
     const internalFiles = ["nginx.conf", "core.js"];
     
-    // Actively remove internal files from the repo directory if they exist
-    // to prevent them from being committed by git add -A
     for (const internal of internalFiles) {
         const internalPath = path.join(REPO_PATH, internal);
         if (fs.existsSync(internalPath)) {
             fs.unlinkSync(internalPath);
             log(`${c.red}✖${c.reset}  ${internal} ${c.gray}removed from repo (internal only)${c.reset}`);
-            changed = true; // Mark as changed so the deletion is committed
+            changed = true;
         }
     }
 
@@ -96,8 +92,9 @@ export function pushPreset(fw) {
             const needsPM = repoPkg.packageManager !== targetPM;
             const needsBuildScript = presetPkg.scripts?.["build:nexcore"] && 
                                    repoPkg.scripts?.["build:nexcore"] !== presetPkg.scripts["build:nexcore"];
+            const needsModuleType = repoPkg.type !== "module";
 
-            if (needsPM || needsBuildScript) {
+            if (needsPM || needsBuildScript || needsModuleType) {
                 const newPkg = { ...repoPkg };
                 
                 if (needsBuildScript) {
@@ -105,6 +102,10 @@ export function pushPreset(fw) {
                         ...repoPkg.scripts, 
                         "build:nexcore": presetPkg.scripts["build:nexcore"] 
                     };
+                }
+
+                if (needsModuleType) {
+                    newPkg.type = "module";
                 }
 
                 const orderedPkg = {};
@@ -122,7 +123,7 @@ export function pushPreset(fw) {
                 }
 
                 saveJSON(dest, orderedPkg);
-                log(`${c.bYellow}↻${c.reset}  package.json  ${c.dim}pm + build:nexcore updated${c.reset}`);
+                log(`${c.bYellow}↻${c.reset}  package.json  ${c.dim}pm + type + build:nexcore updated${c.reset}`);
                 changed = true;
             } else {
                 log(`${c.bGreen}✓${c.reset}  package.json  ${c.gray}unchanged${c.reset}`);

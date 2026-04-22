@@ -4,13 +4,16 @@ export const sync = {
     // Called after build — returns list of { src, dest } to copy into OUTPUT_DIR
     // dest is relative to OUTPUT_DIR, "." means root
     paths(root) {
+        // If standalone exists, it's the source for everything
         if (exists(`${root}/dist/standalone`)) {
             return [
                 { src: "dist/standalone/.next/static", dest: "_next/static" },
                 { src: "dist/standalone/public",       dest: "." },
+                // Also copy the general static folder if it's there
+                { src: "dist/static",                  dest: "_next/static" },
             ];
         }
-        // Standard build: pre-rendered HTML + chunks
+        // Standard build
         return [
             { src: "dist/server/pages", dest: ".",           map: "htmlPages" },
             { src: "dist/static",       dest: "_next/static"                  },
@@ -29,18 +32,15 @@ export const server = {
 };
 
 export const cache = {
-    // Immutable forever — buildId is baked into the path, changes every rebuild
     "/_next/static/": {
         control: "public, max-age=31536000, immutable",
         nginxBlock: "static_assets",
     },
-    // Pre-rendered HTML — revalidate on every request, 304 if unchanged
     "/": {
         control: "public, max-age=0, must-revalidate",
         etag: true,
         nginxBlock: "html_pages",
     },
-    // SSR / dynamic — cache to disk on first render, bust on rebuild
     "@ssr": {
         control: "public, max-age=0, must-revalidate",
         diskCache: true,
@@ -49,11 +49,8 @@ export const cache = {
 };
 
 export const routes = {
-    // NGINX tries static file first, then disk cache, then live SSR
     strategy: "static-first",
-
     types: {
-        // Fully pre-rendered at build time — served directly from disk
         static: {
             match: "try_files",         // $uri $uri/index.html
             fallback: "ssr",
@@ -65,7 +62,6 @@ export const routes = {
             cacheKey: "$uri",
             fallback: null,
         },
-        // API routes — never cache, always proxy
         api: {
             match: "prefix",
             prefix: "/api/",

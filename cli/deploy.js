@@ -48,16 +48,13 @@ export function build(pm) {
 }
 
 // ─── HTML Page Mapper ─────────────────────────────────────────────────────────
-// Maps framework page output to NGINX-friendly structure:
-//   foo.html  →  foo/index.html   (so NGINX try_files $uri/index.html works)
-//   index.html stays as index.html
 function syncHtmlPages(src, dest) {
     const files = execSync(`find ${src} -name "*.html"`, { cwd: "/" })
         .toString().trim().split("\n").filter(Boolean);
 
     for (const file of files) {
-        const rel    = file.replace(src + "/", "");           // e.g. home.html | nested/page.html
-        const route  = rel.replace(/\.html$/, "");            // e.g. home      | nested/page
+        const rel    = file.replace(src + "/", "");
+        const route  = rel.replace(/\.html$/, "");
         const target = route === "index"
             ? path.join(dest, "index.html")
             : path.join(dest, route, "index.html");
@@ -69,17 +66,11 @@ function syncHtmlPages(src, dest) {
 }
 
 // ─── Static Output Sync ───────────────────────────────────────────────────────
-// Reads sync.paths() from the framework's core.js.
-// Each entry: { src: "relative/to/repo", dest: "relative/to/OUTPUT_DIR", map?: "htmlPages" }
-//
-// Busts SSR disk cache on every rebuild — it lives in OUTPUT_DIR/__ssr_cache__
-// and gets wiped here so stale SSR pages don't survive a new deploy.
 export function copyStaticOutput(fw) {
     section("⇲", "Static Sync");
     const s = spinner("Syncing static output");
 
     try {
-        // Wipe everything including previous SSR cache
         run(`rm -rf ${OUTPUT_DIR}/* || true`, "/");
         run(`mkdir -p ${OUTPUT_DIR}`, "/");
 
@@ -97,14 +88,12 @@ export function copyStaticOutput(fw) {
             run(`mkdir -p ${fullDest}`, "/");
 
             if (map === "htmlPages") {
-                // Remap foo.html → foo/index.html for NGINX try_files
                 syncHtmlPages(fullSrc, fullDest);
             } else {
                 run(`cp -r ${fullSrc}/. ${fullDest}/`, "/");
             }
         }
 
-        // Pre-create SSR cache dir so NGINX can serve from it immediately
         run(`mkdir -p ${OUTPUT_DIR}/__ssr_cache__`, "/");
 
         s.stop(true, `Static files → ${c.bCyan}${OUTPUT_DIR}${c.reset}`);
