@@ -1,5 +1,7 @@
 {
   "name": "nexcore-sveltekit",
+  "type": "module",
+  "packageManager": "npm@9.8.0",
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",

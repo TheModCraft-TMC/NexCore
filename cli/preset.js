@@ -27,7 +27,7 @@ function mergeConfigFile(presetFile, repoFile) {
         if (keyRegex.test(content)) {
             content = content.replace(keyRegex, `${key}: ${valStr}`);
         } else {
-            const configStart = content.match(/(const\s+\w+\s*=\s*\{|export\s+default\s*\{)/);
+            const configStart = content.match(/(const\s+\w+\s*=\s*\{|export\s+default\s*\{|module\.exports\s*=\s*\{)/);
             if (configStart) {
                 const index = configStart.index + configStart[0].length;
                 content = content.slice(0, index) + `\n    ${key}: ${valStr},` + content.slice(index);
@@ -46,13 +46,30 @@ function mergeConfigFile(presetFile, repoFile) {
 // ─── Preset Sync ──────────────────────────────────────────────────────────────
 export function pushPreset(fw) {
     if (!PUSH_TURBO_CONFIG) return;
-    const presetDir = `${PRESETS_DIR}/${fw.preset}`;
+    const presetDir = `${PRESETS_DIR}/${fw.preset ?? fw.id}`;
     if (!fs.existsSync(presetDir)) { warn(`Preset dir not found: ${presetDir}`); return; }
 
     section("⬡", "Preset Sync", c.bBlue);
     let changed = false;
 
+    // Files that stay inside the deployment container and should NEVER be 
+    // pushed to the user's repository.
+    const internalFiles = ["nginx.conf", "core.js"];
+    
+    // Actively remove internal files from the repo directory if they exist
+    // to prevent them from being committed by git add -A
+    for (const internal of internalFiles) {
+        const internalPath = path.join(REPO_PATH, internal);
+        if (fs.existsSync(internalPath)) {
+            fs.unlinkSync(internalPath);
+            log(`${c.red}✖${c.reset}  ${internal} ${c.gray}removed from repo (internal only)${c.reset}`);
+            changed = true; // Mark as changed so the deletion is committed
+        }
+    }
+
     for (const file of fs.readdirSync(presetDir)) {
+        if (internalFiles.includes(file)) continue;
+
         const src  = path.join(presetDir, file);
         const dest = path.join(REPO_PATH, file);
 
@@ -67,6 +84,48 @@ export function pushPreset(fw) {
                 changed = true;
             } else {
                 log(`${c.bGreen}✓${c.reset}  turbo.json  ${c.gray}unchanged${c.reset}`);
+            }
+            continue;
+        }
+
+        if (file === "package.json") {
+            const presetPkg = loadJSON(src);
+            const repoPkg   = loadJSON(dest, {});
+
+            const targetPM = "npm@9.8.0";
+            const needsPM = repoPkg.packageManager !== targetPM;
+            const needsBuildScript = presetPkg.scripts?.["build:nexcore"] && 
+                                   repoPkg.scripts?.["build:nexcore"] !== presetPkg.scripts["build:nexcore"];
+
+            if (needsPM || needsBuildScript) {
+                const newPkg = { ...repoPkg };
+                
+                if (needsBuildScript) {
+                    newPkg.scripts = { 
+                        ...repoPkg.scripts, 
+                        "build:nexcore": presetPkg.scripts["build:nexcore"] 
+                    };
+                }
+
+                const orderedPkg = {};
+                delete newPkg.packageManager;
+                
+                for (const key of Object.keys(newPkg)) {
+                    if (key === "scripts") {
+                        orderedPkg.packageManager = targetPM;
+                    }
+                    orderedPkg[key] = newPkg[key];
+                }
+                
+                if (!orderedPkg.packageManager) {
+                    orderedPkg.packageManager = targetPM;
+                }
+
+                saveJSON(dest, orderedPkg);
+                log(`${c.bYellow}↻${c.reset}  package.json  ${c.dim}pm + build:nexcore updated${c.reset}`);
+                changed = true;
+            } else {
+                log(`${c.bGreen}✓${c.reset}  package.json  ${c.gray}unchanged${c.reset}`);
             }
             continue;
         }

@@ -1,96 +1,131 @@
 import { spawn } from "child_process";
-import fs from "fs";
-import { REPO_PATH, FRAMEWORK_PORT, state } from "./config.js";
+import fs         from "fs";
+import path       from "path";
+import { REPO_PATH, OUTPUT_DIR, PRESETS_DIR, FRAMEWORK_PORT, state } from "./config.js";
 import { c, section, spinner } from "./ui.js";
+
+const NGINX_DIR  = new URL("./nginx", import.meta.url).pathname;
+const CACHE_DIR  = path.join(OUTPUT_DIR, "__ssr_cache__");
 
 // ─── Framework Server ─────────────────────────────────────────────────────────
 export function startFrameworkServer(fw) {
     if (state.frameworkProcess) {
         try { process.kill(state.frameworkProcess.pid, "SIGTERM"); } catch {}
     }
-    const { cmd, args, env } = fw.serverCmd(REPO_PATH, FRAMEWORK_PORT);
+
+    const { cmd, args, env } = fw.core.server.cmd(REPO_PATH, FRAMEWORK_PORT);
     const fullEnv = { ...process.env, ...env };
+
     section("⇄", "Framework Server", c.bMagenta);
     const s = spinner("Waiting for server");
 
-    state.frameworkProcess = spawn(cmd, args, { cwd:REPO_PATH, env:fullEnv, stdio:"pipe" });
+    state.frameworkProcess = spawn(cmd, args, { cwd: REPO_PATH, env: fullEnv, stdio: "pipe" });
+
+    state.frameworkProcess.on("exit", (code) => {
+        if (code !== 0 && code !== null)
+            console.error(`\n${c.bRed}✗${c.reset}  Framework server exited with code ${code}`);
+    });
 
     return new Promise(resolve => {
-        const timeout = setTimeout(() => { s.stop(true, `Started (assumed)`); resolve(); }, 10000);
+        const timeout = setTimeout(() => {
+            s.stop(true, `Started (assumed) — check framework logs if 502s occur`);
+            resolve();
+        }, 15000);
+
         const onData = (data) => {
-            if (data.toString().toLowerCase().includes(fw.serverReady.toLowerCase())) {
+            const line = data.toString();
+            if (line.toLowerCase().includes(fw.core.server.readyString.toLowerCase())) {
                 clearTimeout(timeout);
                 s.stop(true, `Listening on :${FRAMEWORK_PORT}`);
                 resolve();
             }
+            if (process.env.DEBUG === "true") process.stdout.write(`[fw] ${line}`);
         };
+
         state.frameworkProcess.stdout.on("data", onData);
         state.frameworkProcess.stderr.on("data", onData);
     });
 }
 
-// ─── NGINX Config Generation ──────────────────────────────────────────────────
-// Generates an NGINX config that:
-//   1. Serves pre-rendered / static files directly from /usr/share/nginx/html
-//   2. Proxies all other requests to the framework's Node server (SSR / dynamic)
+// ─── Token Replacement ────────────────────────────────────────────────────────
+function applyTokens(str) {
+    return str
+        .replace(/__OUTPUT_DIR__/g, OUTPUT_DIR)
+        .replace(/__CACHE_DIR__/g,  CACHE_DIR)
+        .replace(/__PORT__/g,       String(FRAMEWORK_PORT));
+}
+
+// ─── NGINX Config Builder ─────────────────────────────────────────────────────
 function generateNginxConf(fw) {
-    const port = FRAMEWORK_PORT;
-    const prefix = fw.staticPrefix;
+    const base       = fs.readFileSync(path.join(NGINX_DIR, "base.conf"),       "utf8");
+    const presetConf = fs.readFileSync(path.join(PRESETS_DIR, fw.id, "nginx.conf"), "utf8");
 
-    // Framework-specific static asset location (e.g. /_next/, /_nuxt/, /assets/)
-    const staticBlock = prefix ? `
-    # ── Framework static assets ──
-    location ${prefix} {
-        alias /usr/share/nginx/html${prefix};
-        access_log off;
-        add_header Cache-Control "public, max-age=31536000, immutable";
-        try_files $uri @framework;
-    }
-` : "";
+    const hasDiskCache = !!fw.core.routes?.types?.ssr?.diskCache;
+    const luaBlock = hasDiskCache
+        ? buildLuaBlock()
+        : "";
 
-    return `server {
-    listen 80;
-    server_name _;
+    const merged = base
+        .replace("__PRESET_BLOCK__", presetConf.trim())
+        .replace("__LUA_BLOCK__",    luaBlock.trim());
 
-    root /usr/share/nginx/html;
-    index index.html;
-${staticBlock}
-    # ── Static file assets ──
-    location ~* \\.(?:js|css|gif|jpe?g|png|webp|svg|ico|woff2?|ttf|mp4|webm)$ {
-        access_log off;
-        add_header Cache-Control "public, max-age=31536000, immutable";
-        try_files $uri @framework;
-    }
-
-    # ── All requests: try pre-rendered static file, then fall back to framework ──
-    location / {
-        try_files $uri $uri/index.html @framework;
-    }
-
-    # ── Framework server (SSR / dynamic routes) ──
-    location @framework {
-        proxy_pass         http://127.0.0.1:${port};
-        proxy_http_version 1.1;
-        proxy_set_header   Upgrade    $http_upgrade;
-        proxy_set_header   Connection 'upgrade';
-        proxy_set_header   Host       $host;
-        proxy_set_header   X-Real-IP  $remote_addr;
-        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header   X-Forwarded-Proto $scheme;
-        proxy_cache_bypass $http_upgrade;
-    }
-}
-`;
+    return applyTokens(merged);
 }
 
-// ─── NGINX ────────────────────────────────────────────────────────────────────
+function buildLuaBlock() {
+    const lua = fs.readFileSync(path.join(NGINX_DIR, "ssr_cache.lua"), "utf8");
+    const indented = lua.split("\n").map(line => `        ${line}`).join("\n");
+
+    return `
+        # ── Lua SSR cache writer (ssr_cache.lua) ─────────────────────────────
+        body_filter_by_lua_block {
+${indented}
+        }`;
+}
+
+// ─── OpenResty Config Guard ───────────────────────────────────────────────────
+function prepareOpenRestyConfig() {
+    const mainConfDir = "/usr/local/openresty/nginx/conf";
+    const sitesDir    = path.join(mainConfDir, "sites-enabled");
+
+    if (!fs.existsSync(sitesDir)) {
+        fs.mkdirSync(sitesDir, { recursive: true });
+    }
+
+    const mainConfPath = path.join(mainConfDir, "nginx.conf");
+    let content = fs.readFileSync(mainConfPath, "utf8");
+
+    // Ensure our sites-enabled config is included in the main nginx.conf
+    if (!content.includes("include sites-enabled/*;")) {
+        // Insert include before the final '}' of the 'http' block
+        const httpBlockEnd = content.lastIndexOf("}");
+        if (httpBlockEnd !== -1) {
+            content = content.slice(0, httpBlockEnd) + "    include sites-enabled/*;\n" + content.slice(httpBlockEnd);
+            fs.writeFileSync(mainConfPath, content);
+        }
+    }
+}
+
+// ─── NGINX (OpenResty) ────────────────────────────────────────────────────────
 export async function restartNginx(fw) {
-    if (state.nginxProcess) { try { process.kill(state.nginxProcess.pid, "SIGTERM"); } catch {} }
-    const s = spinner("Starting NGINX");
+    if (state.nginxProcess) {
+        try { process.kill(state.nginxProcess.pid, "SIGTERM"); } catch {}
+    }
+
+    const s = spinner("Starting OpenResty");
     try {
-        const nginxConf = "/etc/nginx/sites-available/default";
-        fs.writeFileSync(nginxConf, generateNginxConf(fw));
-        state.nginxProcess = spawn("nginx", ["-g","daemon off;"], { stdio:"inherit" });
-        s.stop(true, `NGINX active → static + proxy :${FRAMEWORK_PORT}`);
-    } catch(e) { s.stop(false, `NGINX failed`); }
+        prepareOpenRestyConfig();
+
+        const conf = generateNginxConf(fw);
+        const sitesDir = "/usr/local/openresty/nginx/conf/sites-enabled";
+        fs.writeFileSync(path.join(sitesDir, "default"), conf);
+
+        // Run OpenResty Nginx in foreground
+        state.nginxProcess = spawn("/usr/local/openresty/bin/openresty", ["-g", "daemon off;"], { stdio: "inherit" });
+
+        const hasDiskCache = !!fw.core.routes?.types?.ssr?.diskCache;
+        s.stop(true, `OpenResty → static + ${hasDiskCache ? "Lua SSR cache + " : ""}proxy :${FRAMEWORK_PORT}`);
+    } catch(e) {
+        s.stop(false, `OpenResty failed: ${e.message}`);
+    }
 }

@@ -1,5 +1,7 @@
 {
   "name": "nexcore-astro",
+  "type": "module",
+  "packageManager": "npm@9.8.0",
   "scripts": {
     "dev": "astro dev",
     "build": "astro build",

@@ -7,7 +7,7 @@ export const WATCH_INTERVAL       = parseInt(process.env.WATCH_INTERVAL  || "60"
 export const DEBUG                = process.env.DEBUG            === "true";
 export const PUSH_TURBO_CONFIG    = process.env.PUSH_TURBO_CONFIG    !== "false";
 export const COMMIT_TURBO_CHANGES = process.env.COMMIT_TURBO_CHANGES !== "false";
-export const NO_COLOR             = process.env.NO_COLOR === "true" || !process.stdout.isTTY;
+export const NO_COLOR             = process.env.NO_COLOR === "false" || !process.stdout.isTTY;
 export const FRAMEWORK_PORT       = parseInt(process.env.FRAMEWORK_PORT || "3000", 10);
 
 // ─── Shared mutable state ────────────────────────────────────────────────────

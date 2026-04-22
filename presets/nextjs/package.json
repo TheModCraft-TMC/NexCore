@@ -1,5 +1,7 @@
 {
   "name": "nexcore-nextjs",
+  "type": "module",
+  "packageManager": "npm@9.8.0",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
