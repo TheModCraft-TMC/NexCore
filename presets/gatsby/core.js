@@ -1,6 +1,6 @@
 export const sync = {paths: () => [{src: "public", dest: "."}]};
 export const server = {
-    cmd: (_, p) => ({cmd: "npx", args: ["serve", "public", "-l", String(p)], env: {}}),
+    cmd: (_, p) => ({cmd: "serve", args: ["public", "-l", String(p)], env: {}}),
     readyString: "accepting connections"
 };
 export const cache = {"/": {control: "public, max-age=0, must-revalidate", etag: true, nginxBlock: "html_pages"}};

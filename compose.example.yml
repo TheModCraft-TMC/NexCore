@@ -1,0 +1,27 @@
+services:
+  master:
+    build:
+      context: .
+      target: master
+    environment:
+      MASTER_TOKEN: ${MASTER_TOKEN:?set MASTER_TOKEN}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET}
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+  site:
+    build:
+      context: .
+      target: runner
+    depends_on:
+      - master
+    environment:
+      MASTER_URL: http://master:8080
+      MASTER_TOKEN: ${MASTER_TOKEN:?set MASTER_TOKEN}
+      GITHUB_URL: ${GITHUB_URL:?set GITHUB_URL}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?set GITHUB_TOKEN}
+      GITHUB_BRANCH: ${GITHUB_BRANCH:-main}
+    ports:
+      - "8081:80"
+    restart: unless-stopped

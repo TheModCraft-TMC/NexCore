@@ -1,30 +1,42 @@
 import { exists } from "../../cli/shell.js";
+import fs from "node:fs";
+
+function isNextBuild(root, directory) {
+    return exists(`${root}/${directory}/BUILD_ID`)
+        || exists(`${root}/${directory}/required-server-files.json`)
+        || exists(`${root}/${directory}/standalone/server.js`);
+}
+
+export function detectNextBuildDir(root) {
+    for (const directory of [".next", "dist"]) {
+        if (isNextBuild(root, directory)) return directory;
+    }
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (entry.isDirectory() && isNextBuild(root, entry.name)) return entry.name;
+    }
+    return ".next";
+}
 
 export const sync = {
     // Called after build — returns list of { src, dest } to copy into OUTPUT_DIR
     // dest is relative to OUTPUT_DIR, "." means root
     paths(root) {
-        // If standalone exists, it's the source for everything
-        if (exists(`${root}/dist/standalone`)) {
-            return [
-                { src: "dist/standalone/.next/static", dest: "_next/static" },
-                { src: "dist/standalone/public",       dest: "." },
-                // Also copy the general static folder if it's there
-                { src: "dist/static",                  dest: "_next/static" },
-            ];
-        }
-        // Standard build
+        const buildDir = detectNextBuildDir(root);
         return [
-            { src: "dist/server/pages", dest: ".",           map: "htmlPages" },
-            { src: "dist/static",       dest: "_next/static"                  },
+            { src: "public",             dest: "." },
+            { src: `${buildDir}/static`,  dest: "_next/static" },
         ];
     },
 };
 
 export const server = {
     cmd(root, port) {
-        if (exists(`${root}/dist/standalone`)) {
-            return { cmd: "node", args: ["dist/standalone/server.js"], env: { PORT: String(port) } };
+        const buildDir = detectNextBuildDir(root);
+        const standalone = exists(`${root}/${buildDir}/standalone/server.js`)
+            ? `${buildDir}/standalone/server.js`
+            : "";
+        if (standalone) {
+            return { cmd: "node", args: [standalone], env: { PORT: String(port) } };
         }
         return { cmd: "npx", args: ["next", "start", "-p", String(port)], env: {} };
     },

@@ -1,6 +1,6 @@
 export const sync = {paths: () => [{src: "dist", dest: "."}]};
 export const server = {
-    cmd: (_, p) => ({cmd: "npx", args: ["serve", "dist", "-l", String(p)], env: {}}),
+    cmd: (_, p) => ({cmd: "serve", args: ["dist", "-l", String(p)], env: {}}),
     readyString: "accepting connections"
 };
 export const cache = {

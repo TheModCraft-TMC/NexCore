@@ -1,42 +1,60 @@
-# Stage 1: Builder (for CLI preparation)
-FROM node:20-slim AS builder
+# Stage 1: Node runtime and CLI preparation
+FROM node:24.20.0-bookworm-slim AS builder
 
-# Install corepack and dos2unix
+# Normalize source files used by both runtime targets.
 RUN apt-get update && apt-get install -y dos2unix && rm -rf /var/lib/apt/lists/*
-RUN corepack enable
 
 # Copy CLI source
 COPY cli/ /app/cli/
 # Fix line endings and make executable
 RUN find /app/cli -type f -exec dos2unix {} + && chmod +x /app/cli/index.js
 
-# Stage 2: Runner (OpenResty base)
-FROM openresty/openresty:latest AS runner
+# Lightweight public webhook/event master. Build with: --target master
+FROM builder AS master
+WORKDIR /app
+LABEL org.opencontainers.image.title="NexCore Master" \
+      org.opencontainers.image.version="0.9.0" \
+      org.opencontainers.image.source="https://github.com/GruenerNinja/NexCore"
+EXPOSE 8080
+CMD ["node", "/app/cli/index.js", "master"]
+
+# Local deployment runner.
+FROM openresty/openresty:1.31.1.1-2-bookworm-fat AS runner
 
 # Set environment variables for pnpm
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 
-LABEL authors="TheModCraft"
+LABEL authors="TheModCraft" \
+      org.opencontainers.image.title="NexCore Runner" \
+      org.opencontainers.image.version="0.9.0" \
+      org.opencontainers.image.source="https://github.com/GruenerNinja/NexCore"
 
-# Install necessary tools and Node.js/pnpm on the OpenResty base image
+# Reuse the pinned Node LTS runtime instead of installing it through a remote
+# setup script.
+COPY --from=builder /usr/local/bin/ /usr/local/bin/
+COPY --from=builder /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+
+# Install build tools and current package managers.
 RUN apt-get update && apt-get install -y \
-    curl \
     git \
     bash \
-    dos2unix \
     python3 \
     make \
     g++ \
     ca-certificates \
-    # Install Node.js v20
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y nodejs \
-    # Clean up apt cache
     && rm -rf /var/lib/apt/lists/*
 
-# Install pnpm globally
-RUN npm install -g pnpm
+RUN npm install -g npm@12.0.2 serve@14.2.6 \
+    && rm -f /usr/local/bin/yarn /usr/local/bin/yarnpkg /usr/local/bin/pnpm /usr/local/bin/pnpx \
+    && corepack enable \
+    && corepack prepare pnpm@11.24.0 --activate \
+    && corepack prepare yarn@1.22.22 --activate \
+    && node --version \
+    && npm --version \
+    && pnpm --version \
+    && yarn --version \
+    && serve --version
 
 WORKDIR /app
 

@@ -1,7 +1,7 @@
 {
   "name": "nexcore-gatsby",
   "type": "module",
-  "packageManager": "npm@9.8.0",
+  "packageManager": "npm@12.0.2",
   "scripts": {
     "dev": "gatsby develop",
     "build": "gatsby build",

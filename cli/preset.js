@@ -2,13 +2,14 @@ import fs from "fs";
 import * as path from "node:path";
 import { REPO_PATH, PRESETS_DIR, PUSH_TURBO_CONFIG, COMMIT_TURBO_CHANGES, GITHUB_BRANCH, DEBUG } from "./config.js";
 import { c, section, log, spinner, warn } from "./ui.js";
-import { run, readRaw, loadJSON, saveJSON } from "./shell.js";
+import { readRaw, loadJSON, saveJSON } from "./shell.js";
+import { runGit } from "./git.js";
 
 // ─── Config Merging ──────────────────────────────────────────────────────────
-function mergeConfigFile(presetFile, repoFile) {
+export function mergeConfigFile(presetFile, repoFile) {
     if (!fs.existsSync(repoFile)) {
         fs.copyFileSync(presetFile, repoFile);
-        log(`${c.lime}↻${c.reset}  ${path.basename(repoFile)} created from preset`);
+        log(`${c.bGreen}↻${c.reset}  ${path.basename(repoFile)} created from preset`);
         return true;
     }
 
@@ -16,16 +17,25 @@ function mergeConfigFile(presetFile, repoFile) {
     let content = fs.readFileSync(repoFile, 'utf-8');
     const original = content;
 
+    // Only Next.js needs legacy output overrides. Other supported frameworks
+    // already build into the paths consumed by their runtime adapters.
     const insertions = fileName.includes("next.config")
-        ? { distDir: "dist", trailingSlash: true, output: "standalone" }
-        : { outDir: "dist" };
+        ? { distDir: "dist", output: "standalone" }
+        : {};
 
     for (const [key, value] of Object.entries(insertions)) {
         const valStr = typeof value === "string" ? `"${value}"` : value;
-        const keyRegex = new RegExp(`${key}\\s*:\\s*['"\`][^'"\`]+['"\`]`, "g");
+        const keyRegex = new RegExp(`\\b${key}\\s*:\\s*(['"\`])([^'"\`]*)\\1`);
+        const existing = content.match(keyRegex);
 
-        if (keyRegex.test(content)) {
-            content = content.replace(keyRegex, `${key}: ${valStr}`);
+        if (existing) {
+            if (existing[2] !== value) {
+                content = content.replace(keyRegex, `${key}: ${valStr}`);
+            }
+        } else if (new RegExp(`\\b${key}\\s*:`).test(content)) {
+            // Do not overwrite expressions or other syntax we cannot compare
+            // safely, and never insert a duplicate property.
+            continue;
         } else {
             const configStart = content.match(/(const\s+\w+\s*=\s*\{|export\s+default\s*\{|module\.exports\s*=\s*\{)/);
             if (configStart) {
@@ -37,7 +47,7 @@ function mergeConfigFile(presetFile, repoFile) {
 
     if (content !== original) {
         fs.writeFileSync(repoFile, content);
-        log(`${c.lime}↻${c.reset}  ${fileName} ${c.gray}patched successfully${c.reset}`);
+        log(`${c.bGreen}↻${c.reset}  ${fileName} ${c.gray}patched successfully${c.reset}`);
         return true;
     }
     return false;
@@ -70,10 +80,18 @@ export function pushPreset(fw) {
         const dest = path.join(REPO_PATH, file);
 
         if (file === "turborepo.json") {
-            const presetCfg = loadJSON(src);
             const turboPath = path.join(REPO_PATH, "turbo.json");
+            if (!fs.existsSync(turboPath)) {
+                log(`${c.bGreen}✓${c.reset}  turbo.json  ${c.gray}not used by project${c.reset}`);
+                continue;
+            }
+            const presetCfg = loadJSON(src);
             const repoCfg   = loadJSON(turboPath);
-            const merged    = { ...repoCfg, ...presetCfg };
+            const merged    = {
+                ...presetCfg,
+                ...repoCfg,
+                tasks: { ...presetCfg.tasks, ...repoCfg.tasks },
+            };
             if (JSON.stringify(repoCfg) !== JSON.stringify(merged)) {
                 saveJSON(turboPath, merged);
                 log(`${c.bYellow}↻${c.reset}  turborepo.json → turbo.json`);
@@ -85,49 +103,9 @@ export function pushPreset(fw) {
         }
 
         if (file === "package.json") {
-            const presetPkg = loadJSON(src);
-            const repoPkg   = loadJSON(dest, {});
-
-            const targetPM = "npm@9.8.0";
-            const needsPM = repoPkg.packageManager !== targetPM;
-            const needsBuildScript = presetPkg.scripts?.["build:nexcore"] && 
-                                   repoPkg.scripts?.["build:nexcore"] !== presetPkg.scripts["build:nexcore"];
-            const needsModuleType = repoPkg.type !== "module";
-
-            if (needsPM || needsBuildScript || needsModuleType) {
-                const newPkg = { ...repoPkg };
-                
-                if (needsBuildScript) {
-                    newPkg.scripts = { 
-                        ...repoPkg.scripts, 
-                        "build:nexcore": presetPkg.scripts["build:nexcore"] 
-                    };
-                }
-
-                if (needsModuleType) {
-                    newPkg.type = "module";
-                }
-
-                const orderedPkg = {};
-                delete newPkg.packageManager;
-                
-                for (const key of Object.keys(newPkg)) {
-                    if (key === "scripts") {
-                        orderedPkg.packageManager = targetPM;
-                    }
-                    orderedPkg[key] = newPkg[key];
-                }
-                
-                if (!orderedPkg.packageManager) {
-                    orderedPkg.packageManager = targetPM;
-                }
-
-                saveJSON(dest, orderedPkg);
-                log(`${c.bYellow}↻${c.reset}  package.json  ${c.dim}pm + type + build:nexcore updated${c.reset}`);
-                changed = true;
-            } else {
-                log(`${c.bGreen}✓${c.reset}  package.json  ${c.gray}unchanged${c.reset}`);
-            }
+            // Runtime selection is lockfile-based and the normal build script is
+            // used, so mutating packageManager/type/scripts is unnecessary.
+            log(`${c.bGreen}✓${c.reset}  package.json  ${c.gray}left untouched${c.reset}`);
             continue;
         }
 
@@ -151,11 +129,11 @@ export function pushPreset(fw) {
 
     const s = spinner("Committing preset changes");
     try {
-        run(`git config user.email "container@deployment.local"`);
-        run(`git config user.name "Deployment Container"`);
-        run(`git add -A`);
-        run(`git commit -m "chore: sync ${fw.id} preset [skip ci]" || true`);
-        run(`git push origin ${GITHUB_BRANCH}`);
+        runGit(["config", "user.email", "container@deployment.local"]);
+        runGit(["config", "user.name", "Deployment Container"]);
+        runGit(["add", "-A"]);
+        runGit(["commit", "-m", `chore: sync ${fw.id} preset [skip ci] [skip nexcore]`]);
+        runGit(["push", "origin", GITHUB_BRANCH], REPO_PATH, { authenticated: true });
         s.stop(true, "Preset committed and pushed");
     } catch(e) { s.stop(false, `Commit failed — ${DEBUG?e.message:""}`); }
 }

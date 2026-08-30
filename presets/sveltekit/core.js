@@ -6,7 +6,7 @@ export const sync = {
 
 export const server = {
     cmd(_root, port) {
-        return { cmd: "npx", args: ["serve", "dist", "-l", String(port)], env: {} };
+        return { cmd: "serve", args: ["dist", "-l", String(port)], env: {} };
     },
     readyString: "accepting connections",
 };
