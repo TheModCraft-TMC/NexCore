@@ -108,3 +108,6 @@ Use different values for `MASTER_TOKEN` and `WEBHOOK_SECRET`, store both as depl
 - `nextcli build` performs one deploy and exits the watcher path.
 
 Run the control-plane tests with `npm test` from the `cli` directory.
+
+See [dependency security status](docs/dependency-security.md) for current tool
+versions, pending upstream fixes, and commands to rebuild with security updates.
