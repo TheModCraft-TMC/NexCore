@@ -49,6 +49,12 @@ Expose port 8080 through HTTPS, then create a GitHub repository or organization 
 
 ## Run local instances
 
+Pull the published runner (AMD64 and ARM64):
+
+```sh
+docker pull themodcrafttmc/nexcore:0.9.2
+```
+
 Build the runner image:
 
 ```sh

@@ -19,15 +19,15 @@ RUN find /app/cli -type f -exec dos2unix {} + && chmod +x /app/cli/index.js
 FROM builder AS master
 WORKDIR /app
 LABEL org.opencontainers.image.title="NexCore Master" \
-      org.opencontainers.image.version="0.9.0" \
+      org.opencontainers.image.version="0.9.2" \
       org.opencontainers.image.source="https://github.com/GruenerNinja/NexCore"
 EXPOSE 8080
 CMD ["node", "/app/cli/index.js", "master"]
 
 # Local deployment runner.
-# CVE-2026-123007: await a verified upstream fix; 1.31.8.1 is also affected.
-# Track https://github.com/openresty/openresty/issues/1166 before changing this pin.
-FROM openresty/openresty:1.31.1.1-2-bookworm-fat AS runner
+# OpenResty 1.31.9.1 includes the NGINX 1.31.9 security fixes.
+# https://openresty.org/en/ann-1031009001.html
+FROM openresty/openresty:1.31.9.1-1-bookworm-fat AS runner
 
 # Set environment variables for pnpm
 ENV PNPM_HOME="/pnpm"
@@ -35,7 +35,7 @@ ENV PATH="$PNPM_HOME:$PATH"
 
 LABEL authors="TheModCraft" \
       org.opencontainers.image.title="NexCore Runner" \
-      org.opencontainers.image.version="0.9.0" \
+      org.opencontainers.image.version="0.9.2" \
       org.opencontainers.image.source="https://github.com/GruenerNinja/NexCore"
 
 # Reuse the pinned Node LTS runtime instead of installing it through a remote
