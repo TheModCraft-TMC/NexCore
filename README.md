@@ -75,6 +75,9 @@ replicas with the new public key) if the master is ever compromised.
 Replicas must run on the same CPU architecture and Node major version as the
 master, because native modules are built there. Mismatches are rejected.
 
+Upgrading from 0.9 runners or the Node master? Follow the
+[migration guide](docs/migration-0.10.md); sites can be moved one at a time.
+
 ### Published images
 
 GitHub Actions (`.github/workflows/docker.yml`) tests and builds every push
