@@ -4,7 +4,7 @@
 ARG NODE_IMAGE=node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
 # TODO: digest-pin these two like the other images once versions are chosen.
 ARG GO_IMAGE=golang:1.27-bookworm
-ARG BUN_IMAGE=oven/bun:1.3.4-debian
+ARG BUN_IMAGE=oven/bun:1.5.0-debian
 # OpenResty 1.31.9.1 includes the NGINX 1.31.9 security fixes.
 # https://openresty.org/en/ann-1031009001.html
 ARG OPENRESTY_IMAGE=openresty/openresty:1.31.9.1-1-bookworm-fat@sha256:2ccd2e2c98c6f8d28f9168433410119bdb8ce04e34ba52c26836a435fde94e4e
