@@ -150,6 +150,42 @@ Keep the master's webhook port behind HTTPS, and rotate `RELEASE_SIGNING_KEY`
 (redeploying replicas with the new public key) if the master is ever
 compromised.
 
+### Git submodules
+
+Submodules are filled in by the master, so builders still never contact GitHub.
+For every entry in `.gitmodules`, the master asks the GitHub API which commit the
+superproject pins at that path, downloads that repository at exactly that
+commit with its `GITHUB_TOKEN`, and recurses into nested submodules (up to 5
+levels). Builders receive the combined tree.
+
+- Submodule URLs may be absolute (`https://github.com/…`, `git@github.com:…`)
+  or relative to the superproject (`../lib.git`). Only GitHub-hosted
+  submodules are supported.
+- `GITHUB_TOKEN` needs read access to every submodule repository (for a
+  fine-grained token: add those repositories with **Contents: read**).
+- Paths leaving the repository, missing pins, and non-GitHub URLs fail the
+  release with a message naming the submodule.
+
+### Running builders
+
+The master never starts builders. A builder is a long-running container that
+you run like any other service (`docker run`, compose, systemd, a Kubernetes
+Deployment). It connects out to `MASTER_URL`, long-polls for jobs, and builds
+one job at a time; when idle it only holds that open request.
+
+- **Scale** by running more builder containers of a kind, on any host that
+  can reach the master. Jobs go to whichever matching builder asks first.
+- **Platforms:** Node servers and Rust need a builder on each architecture in
+  `REPLICA_PLATFORMS`; Go, Java and static sites can be built by any builder
+  of their kind.
+- **Availability:** a builder can be restarted or removed at any time. A job
+  whose builder disappears is reissued to another builder after its timeout.
+  `/health` lists connected builders and jobs waiting for one.
+
+The master deliberately cannot launch containers: that would need the Docker
+socket or cluster credentials on the internet-facing component that also holds
+the signing key.
+
 Upgrading from 0.9 runners or the Node master? Follow the
 [migration guide](docs/migration-0.10.md); sites can be moved one at a time.
 

@@ -234,6 +234,16 @@ func isBuildDir(dir string) bool {
 // returns its SHA-256 and size. Symlinks are kept only when they stay inside
 // root; anything else is copied as the file it points to.
 func PackPaths(root string, paths []string, out string) (string, int64, error) {
+	return packPaths(root, paths, out, excluded)
+}
+
+// PackSource packs a source tree completely (only .git is left out), for
+// handing a repository with its submodules to builders.
+func PackSource(root string, paths []string, out string) (string, int64, error) {
+	return packPaths(root, paths, out, func(rel string, _ bool) bool { return filepath.Base(rel) == ".git" })
+}
+
+func packPaths(root string, paths []string, out string, skip func(rel string, isDir bool) bool) (string, int64, error) {
 	file, err := os.OpenFile(out, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
 	if err != nil {
 		return "", 0, err
@@ -304,7 +314,7 @@ func PackPaths(root string, paths []string, out string) (string, int64, error) {
 				return err
 			}
 			rel, _ := filepath.Rel(root, path)
-			if excluded(rel, d.IsDir()) {
+			if skip(rel, d.IsDir()) {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}

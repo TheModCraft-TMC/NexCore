@@ -132,8 +132,9 @@ func githubTarball(t *testing.T, commit string, files map[string]string) []byte 
 }
 
 type fakeRepo struct {
-	commit string
-	files  map[string]string
+	commit     string
+	files      map[string]string
+	submodules map[string]string // path -> pinned commit
 }
 
 // fakeGitHub serves the commits and tarball endpoints for the repos.
@@ -147,6 +148,13 @@ func fakeGitHub(t *testing.T, repos map[string]fakeRepo) *httptest.Server {
 		switch {
 		case len(parts) == 5 && parts[0] == "repos" && parts[3] == "commits":
 			fmt.Fprint(w, repos[parts[1]+"/"+parts[2]].commit)
+		case len(parts) >= 5 && parts[0] == "repos" && parts[3] == "contents":
+			repo := repos[parts[1]+"/"+parts[2]]
+			if sha, ok := repo.submodules[strings.Join(parts[4:], "/")]; ok && r.URL.Query().Get("ref") != "" {
+				fmt.Fprintf(w, `{"type":"submodule","sha":%q}`, sha)
+				return
+			}
+			http.NotFound(w, r)
 		case len(parts) == 5 && parts[0] == "repos" && parts[3] == "tarball":
 			http.Redirect(w, r, "/codeload/"+parts[1]+"/"+parts[2], http.StatusFound)
 		case len(parts) == 3 && parts[0] == "codeload":
@@ -168,6 +176,25 @@ func otherPlatform() string {
 }
 
 var e2eRepos = map[string]fakeRepo{
+	// A Go service whose library is a submodule with a nested submodule.
+	"owner/gosub": {commit: strings.Repeat("e", 40), submodules: map[string]string{"lib": strings.Repeat("f", 40)}, files: map[string]string{
+		".gitmodules": "[submodule \"lib\"]\n\tpath = lib\n\turl = ../golib.git\n",
+		"go.mod":      "module example.com/gosub\n\ngo 1.22\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ./lib\n",
+		"main.go": `package main
+import ("fmt"; "net/http"; "os"; "example.com/lib")
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, lib.Message()) })
+	http.ListenAndServe("127.0.0.1:"+os.Getenv("PORT"), nil)
+}`,
+	}},
+	"owner/golib": {commit: strings.Repeat("f", 40), submodules: map[string]string{"assets": strings.Repeat("1", 40)}, files: map[string]string{
+		".gitmodules": "[submodule \"assets\"]\n\tpath = assets\n\turl = git@github.com:owner/goassets.git\n",
+		"go.mod":      "module example.com/lib\n\ngo 1.22\n",
+		"lib.go":      "package lib\n\nimport \"example.com/lib/assets\"\n\nfunc Message() string { return \"from submodule\" + assets.Suffix }\n",
+	}},
+	"owner/goassets": {commit: strings.Repeat("1", 40), files: map[string]string{
+		"assets.go": "package assets\n\nconst Suffix = \" (nested)\"\n",
+	}},
 	"owner/goapi": {commit: strings.Repeat("a", 40), files: map[string]string{
 		"go.mod": "module example.com/goapi\n\ngo 1.22\n",
 		"main.go": `package main
@@ -320,5 +347,62 @@ func TestMissingBuilderFailsClearly(t *testing.T) {
 	_, err := o.run(context.Background(), target, o.states[target.Key()])
 	if err == nil || !strings.Contains(err.Error(), "no builder took rust/linux-x64") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// TestGoBuilderWithSubmodules: the master fills in a submodule and its nested
+// submodule; the builder compiles the combined tree.
+func TestGoBuilderWithSubmodules(t *testing.T) {
+	_, body := runBuildE2E(t, "owner/gosub", "go", []string{PlatformID()})
+	if body != "from submodule (nested)" {
+		t.Fatalf("served %q", body)
+	}
+}
+
+func TestGitmodulesParsingAndSafety(t *testing.T) {
+	mods := parseGitmodules([]byte("[submodule \"a\"]\n\tpath = vendor/a\n\turl = ../a.git\n[submodule \"b\"]\n  url = https://github.com/Other/B\n  path = b\n"))
+	if len(mods) != 2 || mods[0].path != "vendor/a" || mods[1].url != "https://github.com/Other/B" {
+		t.Fatalf("parsed %+v", mods)
+	}
+	for raw, want := range map[string]string{
+		"../lib.git":                       "owner/lib",
+		"./tools.git":                      "owner/app/tools",
+		"git@github.com:Other/Thing.git":   "other/thing",
+		"https://github.com/other/thing":   "other/thing",
+		"ssh://git@github.com/other/thing": "other/thing",
+	} {
+		got, err := submoduleRepository(raw, "owner/app")
+		if raw == "./tools.git" {
+			if err == nil {
+				t.Errorf("%s resolved to nested path %q", raw, got)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Errorf("%s -> %q, %v (want %s)", raw, got, err, want)
+		}
+	}
+	if _, err := submoduleRepository("https://gitlab.com/x/y.git", "owner/app"); err == nil || !strings.Contains(err.Error(), "only GitHub") {
+		t.Errorf("non-GitHub submodule: %v", err)
+	}
+	for _, bad := range []string{"../evil", "/etc", "a/../../b", "", "."} {
+		if _, err := safeSubmodulePath(bad); err == nil {
+			t.Errorf("unsafe path %q accepted", bad)
+		}
+	}
+
+	// Rejected before anything is fetched.
+	o := &Orchestrator{cfg: &Config{}}
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{".gitmodules": "[submodule \"x\"]\n path = ../../outside\n url = ../x.git\n"})
+	if _, err := o.AddSubmodules(context.Background(), "owner/app", strings.Repeat("a", 40), dir, 0); err == nil || !strings.Contains(err.Error(), "unsafe submodule path") {
+		t.Fatalf("traversal: %v", err)
+	}
+	writeTree(t, dir, map[string]string{".gitmodules": "[submodule \"x\"]\n path = x\n url = https://gitlab.com/x.git\n"})
+	if _, err := o.AddSubmodules(context.Background(), "owner/app", strings.Repeat("a", 40), dir, 0); err == nil || !strings.Contains(err.Error(), "only GitHub") {
+		t.Fatalf("non-GitHub: %v", err)
+	}
+	if _, err := o.AddSubmodules(context.Background(), "owner/app", "x", dir, maxSubmoduleDepth); err == nil {
+		t.Fatal("depth limit not enforced")
 	}
 }

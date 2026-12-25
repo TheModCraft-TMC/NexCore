@@ -263,6 +263,22 @@ func (o *Orchestrator) run(parent context.Context, t Target, st *targetState) (S
 	if err != nil {
 		return SignedRelease{}, err
 	}
+	// Fill in git submodules, then hand builders the complete tree.
+	added, err := o.AddSubmodules(ctx, t.Repository, commit, root, 0)
+	if err != nil {
+		return SignedRelease{}, err
+	}
+	if added > 0 {
+		combined := sourceFile + ".combined"
+		if _, _, err := PackSource(filepath.Join(inspect, "src"), []string{filepath.Base(root)}, combined); err != nil {
+			os.Remove(combined)
+			return SignedRelease{}, err
+		}
+		if err := os.Rename(combined, sourceFile); err != nil {
+			return SignedRelease{}, err
+		}
+		log.Printf("[build] %s: added %d submodule(s)", t.Key(), added)
+	}
 	fw := DetectFramework(root)
 	if fw == nil {
 		return SignedRelease{}, fmt.Errorf("no supported framework detected")

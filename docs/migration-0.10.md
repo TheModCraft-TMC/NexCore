@@ -169,7 +169,8 @@ During the old setup, `GITHUB_TOKEN` lived on every runner. Once the last
 runner is gone:
 
 1. Create a new **fine-grained** token limited to the repositories in
-   `BUILD_TARGETS`, with only **Contents: read**. The Go master never pushes.
+   `BUILD_TARGETS` (plus any repositories they use as git submodules), with
+   only **Contents: read**. The Go master never pushes.
 2. Put it on the master, restart it, and revoke the old token.
 
 ## Variable mapping
