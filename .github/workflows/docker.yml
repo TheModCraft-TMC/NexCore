@@ -66,6 +66,7 @@ jobs:
           - target: builder-java
           - target: builder-go
           - target: builder-rust
+          - target: scaler
           - target: runner
             legacy-tags: true
     steps:

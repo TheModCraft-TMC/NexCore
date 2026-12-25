@@ -35,6 +35,10 @@ func main() {
 		if err := builder(); err != nil {
 			log.Fatalf("[builder] %v", err)
 		}
+	case "scaler":
+		if err := scaler(); err != nil {
+			log.Fatalf("[scaler] %v", err)
+		}
 	case "replica":
 		if err := replica(); err != nil {
 			log.Fatalf("[replica] %v", err)
@@ -52,7 +56,7 @@ func main() {
 		}
 		fmt.Printf("RELEASE_PUBLIC_KEY=%s\n", PublicKeyB64(key))
 	default:
-		fmt.Fprintf(os.Stderr, "usage: nexcore master|builder|replica|keygen|pubkey\n")
+		fmt.Fprintf(os.Stderr, "usage: nexcore master|builder|scaler|replica|keygen|pubkey\n")
 		os.Exit(2)
 	}
 }
@@ -65,6 +69,16 @@ func builder() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return NewBuildAgent(cfg).Run(ctx)
+}
+
+func scaler() error {
+	cfg, err := LoadScalerConfig()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return NewScaler(cfg).Run(ctx)
 }
 
 func replica() error {

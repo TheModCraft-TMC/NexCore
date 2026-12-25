@@ -58,7 +58,22 @@ EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/nexcore"]
 CMD ["master"]
 
+# ─── Scaler: starts one-job builders on demand ───────────────────────────────
+# docker build --target scaler ...  Reads GET /builders/demand from the master
+# and starts builder containers through this host's Docker socket. Runs as root
+# to use the socket; holds BUILDER_TOKEN, no other secret, and serves nothing.
+FROM ${MASTER_BASE} AS scaler
+COPY --from=core-build /out/nexcore /usr/local/bin/nexcore
+LABEL org.opencontainers.image.title="NexCore Scaler" \
+      org.opencontainers.image.version="0.10.0" \
+      org.opencontainers.image.source="https://github.com/GruenerNinja/NexCore"
+USER 0:0
+ENTRYPOINT ["/usr/local/bin/nexcore"]
+CMD ["scaler"]
+
 # ─── Builders: claim jobs from the master, hold no secrets ───────────────────
+# /var/lib/nexcore-cache is owned by the builder user so a named volume mounted
+# there (shared by all builders, e.g. via the scaler) starts out writable.
 # Each runs as an unprivileged user and only needs MASTER_URL and BUILDER_TOKEN.
 
 # Node frameworks with Bun. Shares NODE_IMAGE with the replica so the recorded
@@ -71,7 +86,7 @@ RUN apt-get update \
     && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin nexcore \
-    && install -d -o nexcore -g nexcore /var/lib/nexcore-builder
+    && install -d -o nexcore -g nexcore /var/lib/nexcore-builder /var/lib/nexcore-cache
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN ln -s /usr/local/bin/bun /usr/local/bin/bunx && bun --version && node --version
 COPY --from=core-build /out/nexcore /usr/local/bin/nexcore
@@ -89,7 +104,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin nexcore \
-    && install -d -o nexcore -g nexcore /var/lib/nexcore-builder
+    && install -d -o nexcore -g nexcore /var/lib/nexcore-builder /var/lib/nexcore-cache
 COPY --from=core-build /out/nexcore /usr/local/bin/nexcore
 LABEL org.opencontainers.image.title="NexCore Builder (Java)" org.opencontainers.image.version="0.10.0"
 USER nexcore
@@ -102,7 +117,7 @@ CMD ["builder"]
 # GOTOOLCHAIN=auto fetches newer toolchains a go.mod asks for (checksum-verified).
 FROM ${GO_IMAGE} AS builder-go
 RUN useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin nexcore \
-    && install -d -o nexcore -g nexcore /var/lib/nexcore-builder
+    && install -d -o nexcore -g nexcore /var/lib/nexcore-builder /var/lib/nexcore-cache
 COPY --from=core-build /out/nexcore /usr/local/bin/nexcore
 LABEL org.opencontainers.image.title="NexCore Builder (Go)" org.opencontainers.image.version="0.10.0"
 USER nexcore
@@ -118,7 +133,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin nexcore \
-    && install -d -o nexcore -g nexcore /var/lib/nexcore-builder \
+    && install -d -o nexcore -g nexcore /var/lib/nexcore-builder /var/lib/nexcore-cache \
     && chown -R nexcore:nexcore "$RUSTUP_HOME"
 COPY --from=core-build /out/nexcore /usr/local/bin/nexcore
 LABEL org.opencontainers.image.title="NexCore Builder (Rust)" org.opencontainers.image.version="0.10.0"

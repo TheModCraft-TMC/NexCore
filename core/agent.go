@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,9 @@ type BuilderConfig struct {
 	Kinds             []string
 	DataDir           string
 	Cache             bool
+	CacheDir          string        // shared between builders when mounted from one volume
+	Once              bool          // exit after one job (containers started by a scaler)
+	IdleExit          time.Duration // exit after this long without a job (0: never)
 	MavenVersion      string
 	JavaDistributions map[string]string
 }
@@ -58,8 +62,19 @@ func LoadBuilderConfig() (*BuilderConfig, error) {
 		Platform:     PlatformID(),
 		DataDir:      envOr("DATA_DIR", "/var/lib/nexcore-builder"),
 		Cache:        os.Getenv("BUILDER_CACHE") != "false",
+		Once:         os.Getenv("BUILDER_ONCE") == "true",
 		MavenVersion: envOr("MAVEN_VERSION", "3.9.16"),
 	}
+	cfg.CacheDir = envOr("BUILDER_CACHE_DIR", filepath.Join(cfg.DataDir, "cache"))
+	idleDefault := 0
+	if cfg.Once {
+		idleDefault = 120 // a one-job builder that never gets a job should not linger
+	}
+	idle, err := strconv.Atoi(envOr("BUILDER_IDLE_EXIT_SECONDS", strconv.Itoa(idleDefault)))
+	if err != nil || idle < 0 {
+		return nil, fmt.Errorf("BUILDER_IDLE_EXIT_SECONDS must be a non-negative integer")
+	}
+	cfg.IdleExit = time.Duration(idle) * time.Second
 	if u, err := url.Parse(cfg.MasterURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return nil, fmt.Errorf("MASTER_URL must be an http(s) URL")
 	}
@@ -75,7 +90,6 @@ func LoadBuilderConfig() (*BuilderConfig, error) {
 	if len(cfg.Kinds) == 0 {
 		return nil, fmt.Errorf("BUILDER_KINDS is required (set by the builder image)")
 	}
-	var err error
 	if cfg.JavaDistributions, err = ParseJavaDistributions(envOr("JAVA_DISTRIBUTIONS", "linux-x64=temurin,linux-arm64=zulu")); err != nil {
 		return nil, err
 	}
@@ -108,8 +122,17 @@ func (a *BuildAgent) post(ctx context.Context, path, token, contentType string, 
 func (a *BuildAgent) Run(ctx context.Context) error {
 	log.Printf("[builder] %s (%s) building %s for %s", a.cfg.Name, a.cfg.Platform, strings.Join(a.cfg.Kinds, ", "), a.cfg.MasterURL)
 	backoff := time.Second
+	lastActive := time.Now()
 	for ctx.Err() == nil {
-		claim, _ := json.Marshal(BuilderInfo{Name: a.cfg.Name, Platform: a.cfg.Platform, Kinds: a.cfg.Kinds})
+		if a.cfg.IdleExit > 0 && time.Since(lastActive) > a.cfg.IdleExit {
+			log.Printf("[builder] no job for %s; exiting", a.cfg.IdleExit)
+			return nil
+		}
+		wait := 25
+		if a.cfg.IdleExit > 0 && a.cfg.IdleExit < 50*time.Second {
+			wait = max(1, int(a.cfg.IdleExit.Seconds()/2))
+		}
+		claim, _ := json.Marshal(BuilderInfo{Name: a.cfg.Name, Platform: a.cfg.Platform, Kinds: a.cfg.Kinds, WaitSeconds: wait})
 		res, err := a.post(ctx, "/builders/claim", a.cfg.Token, "application/json", bytes.NewReader(claim), nil)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -131,6 +154,10 @@ func (a *BuildAgent) Run(ctx context.Context) error {
 			backoff = time.Second
 			if err == nil {
 				a.runJob(ctx, spec)
+				lastActive = time.Now()
+				if a.cfg.Once {
+					return nil
+				}
 			}
 		case http.StatusUnauthorized:
 			res.Body.Close()
@@ -268,7 +295,15 @@ func (j *jobRunner) cache(name string) string {
 	if !j.agent.cfg.Cache {
 		return filepath.Join(j.work, "cache", name)
 	}
-	return filepath.Join(j.agent.cfg.DataDir, "cache", name)
+	dir := j.agent.cfg.CacheDir
+	if dir == "" {
+		dir = filepath.Join(j.agent.cfg.DataDir, "cache")
+	}
+	// Toolchains (GOPATH, CARGO_HOME, ...) require absolute paths.
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return filepath.Join(dir, name)
 }
 
 // env is everything build code sees: no NexCore secret is in it.
@@ -418,7 +453,10 @@ func (j *jobRunner) buildJava(ctx context.Context, fw *Framework) (string, []str
 	dir := "target"
 	switch fw.ID {
 	case "spring-maven":
-		args := []string{"-B", "-ntp", "-Dmaven.repo.local=" + j.cache("m2"), "clean", "package", "-DskipTests"}
+		// File locks keep a Maven repository shared by parallel builders consistent.
+		args := []string{"-B", "-ntp", "-Dmaven.repo.local=" + j.cache("m2"),
+			"-Daether.syncContext.named.factory=file-lock", "-Daether.syncContext.named.nameMapper=file-gav",
+			"clean", "package", "-DskipTests"}
 		if exists(filepath.Join(j.root, "mvnw")) {
 			err = j.run(ctx, j.root, env, "sh", append([]string{"./mvnw"}, args...)...)
 		} else {

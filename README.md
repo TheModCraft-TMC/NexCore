@@ -39,7 +39,8 @@ GitHub ─signed webhook─▶ master (Go, no toolchains)          builders (no 
 ```
 
 All roles are the same static Go binary (`core/`, standard library only):
-`nexcore master`, `nexcore builder` and `nexcore replica`.
+`nexcore master`, `nexcore builder`, `nexcore scaler` (optional, starts
+builders on demand) and `nexcore replica`.
 
 ### How it works
 
@@ -186,6 +187,55 @@ The master deliberately cannot launch containers: that would need the Docker
 socket or cluster credentials on the internet-facing component that also holds
 the signing key.
 
+#### Starting builders on demand: the scaler
+
+`nexcore scaler` is a third, optional container that runs on a builder host
+next to its Docker socket:
+
+```text
+master ──GET /builders/demand──▶ scaler ──Docker API──▶ one-job builder containers
+(no socket, unchanged)           (per builder host)      (exit after their job)
+```
+
+Every few seconds (`SCALER_INTERVAL_SECONDS`) it reads the master's demand:
+queued and running jobs by kind and platform. It then starts the missing
+builders, up to `SCALER_MAX` per kind (default `node=2,java=1,go=1,rust=1`).
+It only starts builders for jobs this host can build: jobs for any platform,
+cross-compiled jobs, and native jobs for its own architecture. For several
+architectures, run one scaler per architecture.
+
+Builders it starts run with `BUILDER_ONCE=true`: they build one job in a fresh
+container and exit, and Docker removes them. No build can leave anything
+behind for the next one. A started builder that never gets a job exits after
+`BUILDER_IDLE_EXIT_SECONDS` (default 120). Containers run with all
+capabilities dropped and `no-new-privileges`, optionally with a memory limit
+(`SCALER_BUILDER_MEMORY_MB`).
+
+The scaler holds `BUILDER_TOKEN` (to read demand and hand to builders) and the
+Docker socket, which is root on its host. It exposes no port and refuses
+`GITHUB_TOKEN`, the signing key, `WEBHOOK_SECRET` and `MASTER_TOKEN`. Run it on
+builder hosts, not on the master's host.
+
+#### Shared caches
+
+All builders on a host can share one download cache: mount one volume and
+point `BUILDER_CACHE_DIR` at it. The scaler does this automatically with
+`SCALER_CACHE_VOLUME` (default `nexcore-builder-cache`). Every job still gets
+its own fresh `node_modules` (and Maven/Gradle/Go/Cargo work directories);
+only the downloaded packages are shared:
+
+- Bun's install cache is content addressed and safe for concurrent installs;
+  installs link from it instead of downloading again.
+- Maven runs with file locking (`aether.syncContext.named.factory=file-lock`),
+  so parallel builds can share one local repository. Gradle, Go modules and
+  Cargo lock their caches themselves.
+
+A shared cache is also shared trust: a malicious package written into it by one
+build could be picked up by later builds of other repositories. Use separate
+cache volumes for repositories that must not trust each other, or
+`SCALER_CACHE_VOLUME=none` (or `BUILDER_CACHE=false`) for fully isolated
+builds.
+
 Upgrading from 0.9 runners or the Node master? Follow the
 [migration guide](docs/migration-0.10.md); sites can be moved one at a time.
 
@@ -257,6 +307,7 @@ All images are published to `themodcrafttmc/nexcore`, told apart by tag prefix:
 | `builder-java-X.Y.Z`, `builder-java-latest` | Builder for Spring Boot (JDK downloaded per job) |
 | `builder-go-X.Y.Z`, `builder-go-latest` | Builder for Go services (cross-compiles) |
 | `builder-rust-X.Y.Z`, `builder-rust-latest` | Builder for Rust services (native) |
+| `scaler-X.Y.Z`, `scaler-latest` | Optional scaler: starts one-job builders on demand (distroless) |
 | `replica-X.Y.Z`, `replica-X.Y`, `replica-latest` | Go replica: serves signed packages (no build tools) |
 | `runner-X.Y.Z`, `runner-latest` | Legacy building runner, kept during migration |
 
@@ -340,6 +391,19 @@ kind and platform.
 | `BUILDER_KINDS` | builder | set by the image | `node`, `java`, `go` and/or `rust`. |
 | `BUILDER_NAME` | builder | hostname | Shown on `/health` and in logs. |
 | `BUILDER_CACHE` | builder | `true` | Keep Bun, Maven, Gradle, Go and Cargo caches between jobs. `false` isolates every job. |
+| `BUILDER_CACHE_DIR` | builder | `$DATA_DIR/cache` | Cache location; point several builders at one mounted volume to share it. |
+| `BUILDER_ONCE` | builder | `false` | Exit after one job (set by the scaler). |
+| `BUILDER_IDLE_EXIT_SECONDS` | builder | `0` (`120` with `BUILDER_ONCE`) | Exit after this long without a job. |
+| `MASTER_URL` | scaler | required | Where to read demand. |
+| `SCALER_MAX` | scaler | `node=2,java=1,go=1,rust=1` | Most builders of each kind running at once on this host. |
+| `SCALER_IMAGE` | scaler | `themodcrafttmc/nexcore:builder-{kind}-latest` | Builder image; `{kind}` is replaced. Pin a version in production. |
+| `SCALER_BUILDER_MASTER_URL` | scaler | `MASTER_URL` | Master URL as builders reach it, if different. |
+| `SCALER_NETWORK` | scaler | none | Docker network to attach builders to. |
+| `SCALER_CACHE_VOLUME` | scaler | `nexcore-builder-cache` | Volume shared by the builders it starts; `none` disables. |
+| `SCALER_BUILDER_MEMORY_MB` | scaler | none | Memory limit per builder container. |
+| `SCALER_INTERVAL_SECONDS` | scaler | `5` | How often demand is checked. |
+| `SCALER_NAME` | scaler | hostname | Labels the containers this scaler owns. |
+| `DOCKER_SOCKET` | scaler | `/var/run/docker.sock` | Docker Engine socket. |
 | `MAVEN_VERSION` | builder | `3.9.16` | Maven for projects without `mvnw`, verified against Maven Central's SHA-512. |
 | `DATA_DIR` | builder | `/var/lib/nexcore-builder` | Job directories and caches. |
 | `RELEASE_PUBLIC_KEY` | replica | required | Public key printed by `keygen` and by the master on startup. |
@@ -456,8 +520,8 @@ Use different values for `MASTER_TOKEN` and `WEBHOOK_SECRET`, store both as depl
 - `nextcli master` starts the webhook/event master.
 - `nextcli watch` performs an initial deploy, then uses master events or legacy polling according to `DEPLOY_MODE`.
 - `nextcli build` performs one deploy and exits the watcher path.
-- `nexcore master` / `nexcore builder` / `nexcore replica` run the Go master,
-  a builder and a replica.
+- `nexcore master` / `nexcore builder` / `nexcore scaler` / `nexcore replica`
+  run the Go master, a builder, the optional scaler and a replica.
 - `nexcore keygen` prints a release key pair; `nexcore pubkey` derives the
   public key from `RELEASE_SIGNING_KEY`.
 - Run the Go tests with `go test ./...` from the `core` directory; add

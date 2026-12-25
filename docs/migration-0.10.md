@@ -107,6 +107,11 @@ docker run -d --name nexcore-builder-node --restart unless-stopped \
   themodcrafttmc/nexcore:builder-node-0.10.0
 ```
 
+Instead of always-on builders you can run one `nexcore scaler` per builder
+host. It starts a fresh one-job builder per queued job, up to `SCALER_MAX`,
+with a shared download cache. See "Starting builders on demand" in the README
+and `compose.example.yml`.
+
 The builder appears under `"builders"` on `/health` and picks up the waiting
 job; `docker logs -f nexcore-builder-node` shows the build output. Builders
 refuse to start if `GITHUB_TOKEN`, `RELEASE_SIGNING_KEY`, `WEBHOOK_SECRET` or
