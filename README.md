@@ -42,6 +42,65 @@ Both roles are the same static Go binary (`core/`, standard library only):
 `nexcore master` and `nexcore replica`. Node remains on replicas only to run
 SSR application servers; static sites are served without it.
 
+### How it works
+
+**The master decides what is built.** Only repositories listed in
+`BUILD_TARGETS` are cloned and built. A replica's `GITHUB_REPOSITORY` and
+`GITHUB_BRANCH` are only a label that says which packages it wants. The
+replica never contacts GitHub, needs no repository URL or token, and cannot
+add repositories to the build list.
+
+| | Master | Replica |
+| --- | --- | --- |
+| Which repositories exist | `BUILD_TARGETS=owner/site@main,…` | — |
+| GitHub access | `GITHUB_TOKEN`, clones over HTTPS | none |
+| `owner/site@main` | builds it and signs packages for it | subscribes to it and accepts only packages signed for it |
+
+```text
+GitHub push (owner/site@main) → master: listed in BUILD_TARGETS?
+  yes → clone → build → sign "owner/site@main" → store
+        → release event to replicas subscribed to owner/site@main
+        → each replica fetches the newest package, verifies it, swaps it in
+  no  → relayed to legacy runners only; nothing is built
+```
+
+**Notification is pushed, the package is pulled.** Each replica keeps one
+outbound connection open to `GET /releases/events` (server-sent events). When a
+build finishes, the master sends a short `release` event to the replicas of
+that repository and branch. The event is only a hint: the replica then asks
+`GET /releases/latest`, verifies the signed manifest, and downloads
+`GET /releases/<id>/artifact` over plain HTTP. This split means:
+
+- replicas accept no inbound connections, so they work behind NAT and the
+  master needs no list of replica addresses;
+- packages travel as binary downloads with a known size and hash, not as text
+  over the event stream;
+- a replica still installing a release finishes first and then fetches only the
+  newest one, and a slow replica never holds up the others;
+- on every connect and reconnect the replica checks `latest`, so one that was
+  offline catches up immediately without any event replay.
+
+**Why replicas cannot request builds.** Every replica holds `MASTER_TOKEN`. If
+subscribing could add a repository to the build list, a compromised replica
+could make the master clone and build any repository the GitHub token can
+read, and building runs that repository's scripts on the most sensitive
+machine. The explicit `BUILD_TARGETS` list closes that path.
+
+**What a single builder gets you:**
+
+- **One build per push, however many servers.** Ten replicas cost one build
+  and ten downloads of a finished, often few-MB package.
+- **Identical code everywhere.** Every replica runs the same bytes, checked by
+  hash; independent builds on each server could resolve dependencies
+  differently.
+- **Secrets and tools in one place.** The token, git, compilers and
+  `node_modules` exist only on the master.
+- **Shared cache and parallel builds.** Bun's package cache is shared across
+  sites, different sites build concurrently (`BUILD_CONCURRENCY`), and quick
+  successive pushes to one site collapse into one build.
+- **Fast scaling and recovery.** A new or restarted replica serves within
+  seconds from a ready package instead of building first.
+
 Security properties:
 
 - `GITHUB_TOKEN` and `RELEASE_SIGNING_KEY` exist only on the master. Replicas
@@ -146,7 +205,7 @@ state. A replica that is offline fetches the newest package when it reconnects.
 | `RELEASE_RETENTION` | master | `5` | Packages kept per target. |
 | `DATA_DIR` | master | `/var/lib/nexcore` | Workspaces, Bun cache, and packages. Mount a volume. |
 | `RELEASE_PUBLIC_KEY` | replica | required | Public key printed by `keygen` and by the master on startup. |
-| `GITHUB_REPOSITORY` | replica | required | Target to serve, `owner/repo`. |
+| `GITHUB_REPOSITORY` | replica | required | Which packages to serve, `owner/repo`. A label only: the replica never contacts GitHub. |
 | `GITHUB_BRANCH` | replica | `main` | Branch to serve. |
 | `FRAMEWORK_PORT` | replica | `3000` | SSR servers alternate between this port and the next one. |
 | `DATA_DIR` | replica | `/var/lib/nexcore-replica` | Unpacked releases and state. |
