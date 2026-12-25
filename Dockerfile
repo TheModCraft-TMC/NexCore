@@ -1,5 +1,5 @@
 # Stage 1: Node runtime and CLI preparation
-FROM node:24.22.3-bookworm-slim AS builder
+FROM node:26.15.1-bookworm-slim AS builder
 
 # Normalize source files used by both runtime targets.
 RUN apt-get update \
