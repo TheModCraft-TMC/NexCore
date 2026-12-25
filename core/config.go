@@ -1,0 +1,187 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Target is one repository branch the master builds and publishes.
+type Target struct {
+	Repository string // owner/repo, lower case
+	Branch     string
+}
+
+func (t Target) Key() string { return t.Repository + "@" + t.Branch }
+
+type Config struct {
+	Port          int
+	MasterToken   string
+	WebhookSecret string
+	MaxBodyBytes  int64
+	HistorySize   int
+
+	// Builder. Disabled when Targets is empty; the master then only relays
+	// deploy events to legacy runners.
+	GitHubToken  string
+	SigningKey   ed25519.PrivateKey
+	Targets      map[string]Target
+	Concurrency  int
+	BuildTimeout time.Duration
+	BuildEnv     []string // BUILD_ENV_FOO=bar is passed to builds as FOO=bar
+	DataDir      string
+	Retention    int
+}
+
+var secretEnv = []string{"MASTER_TOKEN", "WEBHOOK_SECRET", "GITHUB_TOKEN", "RELEASE_SIGNING_KEY"}
+
+// takeSecrets reads the secrets and removes them from the environment so no
+// child process (git aside, which gets its header explicitly) inherits them.
+func takeSecrets() map[string]string {
+	values := map[string]string{}
+	for _, name := range secretEnv {
+		values[name] = os.Getenv(name)
+		os.Unsetenv(name)
+	}
+	return values
+}
+
+func envInt(name string, fallback int) (int, error) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 {
+		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return value, nil
+}
+
+func ParseTargets(raw string) (map[string]Target, error) {
+	targets := map[string]Target{}
+	for _, item := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' }) {
+		repo, branch, found := strings.Cut(item, "@")
+		if !found || branch == "" {
+			branch = "main"
+		}
+		repository := NormalizeRepository(repo)
+		if repository == "" || !ValidBranch(branch) {
+			return nil, fmt.Errorf("BUILD_TARGETS: %q is not owner/repo[@branch]", item)
+		}
+		t := Target{Repository: repository, Branch: branch}
+		targets[t.Key()] = t
+	}
+	return targets, nil
+}
+
+func LoadConfig() (*Config, error) {
+	secrets := takeSecrets()
+	cfg := &Config{
+		MasterToken:   secrets["MASTER_TOKEN"],
+		WebhookSecret: secrets["WEBHOOK_SECRET"],
+		GitHubToken:   secrets["GITHUB_TOKEN"],
+		DataDir:       os.Getenv("DATA_DIR"),
+	}
+	if cfg.DataDir == "" {
+		cfg.DataDir = "/var/lib/nexcore"
+	}
+	if cfg.MasterToken == "" {
+		return nil, fmt.Errorf("MASTER_TOKEN is required")
+	}
+	if cfg.WebhookSecret == "" {
+		return nil, fmt.Errorf("WEBHOOK_SECRET is required")
+	}
+	if cfg.MasterToken == cfg.WebhookSecret {
+		return nil, fmt.Errorf("MASTER_TOKEN and WEBHOOK_SECRET must differ")
+	}
+
+	var err error
+	if cfg.Port, err = envInt("MASTER_PORT", 8080); err != nil {
+		return nil, err
+	}
+	maxBody, err := envInt("WEBHOOK_MAX_BODY", 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxBodyBytes = int64(maxBody)
+	if cfg.HistorySize, err = envInt("EVENT_HISTORY_SIZE", 1000); err != nil {
+		return nil, err
+	}
+	if cfg.Concurrency, err = envInt("BUILD_CONCURRENCY", 2); err != nil {
+		return nil, err
+	}
+	if cfg.Retention, err = envInt("RELEASE_RETENTION", 5); err != nil {
+		return nil, err
+	}
+	timeoutMinutes, err := envInt("BUILD_TIMEOUT_MINUTES", 30)
+	if err != nil {
+		return nil, err
+	}
+	cfg.BuildTimeout = time.Duration(timeoutMinutes) * time.Minute
+
+	if cfg.Targets, err = ParseTargets(os.Getenv("BUILD_TARGETS")); err != nil {
+		return nil, err
+	}
+	if len(cfg.Targets) > 0 {
+		if cfg.GitHubToken == "" {
+			return nil, fmt.Errorf("GITHUB_TOKEN is required when BUILD_TARGETS is set")
+		}
+		if secrets["RELEASE_SIGNING_KEY"] == "" {
+			return nil, fmt.Errorf("RELEASE_SIGNING_KEY is required when BUILD_TARGETS is set (run: nexcore keygen)")
+		}
+		if cfg.SigningKey, err = ParsePrivateKey(secrets["RELEASE_SIGNING_KEY"]); err != nil {
+			return nil, err
+		}
+	}
+
+	for _, entry := range os.Environ() {
+		if name, value, ok := strings.Cut(entry, "="); ok && strings.HasPrefix(name, "BUILD_ENV_") && len(name) > len("BUILD_ENV_") {
+			cfg.BuildEnv = append(cfg.BuildEnv, strings.TrimPrefix(name, "BUILD_ENV_")+"="+value)
+		}
+	}
+	cfg.DataDir = filepath.Clean(cfg.DataDir)
+	return cfg, nil
+}
+
+func NormalizeRepository(value string) string {
+	repository := strings.TrimSpace(value)
+	lower := strings.ToLower(repository)
+	for _, prefix := range []string{"git@github.com:", "ssh://git@github.com/", "https://github.com/", "http://github.com/", "github.com/"} {
+		if strings.HasPrefix(lower, prefix) {
+			repository = repository[len(prefix):]
+			break
+		}
+	}
+	repository = strings.TrimSuffix(repository, ".git")
+	if strings.HasSuffix(strings.ToLower(repository), ".git") {
+		repository = repository[:len(repository)-4]
+	}
+	repository = strings.Trim(repository, "/")
+	repository = strings.ToLower(repository)
+	if !repositoryPattern.MatchString(repository) || strings.Contains(repository, "..") {
+		return ""
+	}
+	return repository
+}
+
+func BranchFromRef(ref string) string {
+	if !strings.HasPrefix(ref, "refs/heads/") {
+		return ""
+	}
+	return strings.TrimPrefix(ref, "refs/heads/")
+}
+
+var (
+	repositoryPattern = regexp.MustCompile(`^[a-z0-9._-]+/[a-z0-9._-]+$`)
+	branchPattern     = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+)
+
+func ValidBranch(branch string) bool {
+	return branchPattern.MatchString(branch) && !strings.Contains(branch, "..") && !strings.HasPrefix(branch, "-")
+}

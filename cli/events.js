@@ -1,24 +1,24 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { GITHUB_BRANCH, MASTER_TOKEN, MASTER_URL } from "./config.js";
+import { GITHUB_BRANCH, GITHUB_REPOSITORY, GITHUB_URL, MASTER_TOKEN, MASTER_URL } from "./config.js";
 import { normalizeRepository } from "./repository.js";
 import { warn } from "./ui.js";
 
-export function eventStreamUrl(masterUrl, repository, branch) {
+export function eventStreamUrl(masterUrl, repository, branch, path = "events") {
     const base = masterUrl.endsWith("/") ? masterUrl : `${masterUrl}/`;
-    const url = new URL("events", base);
+    const url = new URL(path, base);
     url.searchParams.set("repository", repository);
     url.searchParams.set("branch", branch);
     return url;
 }
 
-export async function consumeEventStream(body, onEvent) {
+export async function consumeEventStream(body, onEvent, eventType = "deploy") {
     const decoder = new TextDecoder();
     let buffer = "";
     let event = {};
 
     function consumeLine(line) {
         if (line === "") {
-            if (event.event === "deploy" && event.data) {
+            if (event.event === eventType && event.data) {
                 const data = JSON.parse(event.data);
                 onEvent({ ...data, id: event.id ? Number(event.id) : data.id });
             }
@@ -49,19 +49,21 @@ export async function consumeEventStream(body, onEvent) {
 export async function watchDeployEvents(onDeploy, {
     masterUrl = MASTER_URL,
     token = MASTER_TOKEN,
-    githubUrl = process.env.GITHUB_URL,
-    repository = process.env.GITHUB_REPOSITORY,
+    githubUrl = GITHUB_URL,
+    repository = GITHUB_REPOSITORY,
     branch = GITHUB_BRANCH,
     signal,
     fetchImpl = fetch,
     onConnected = () => {},
+    path = "events",
+    eventType = "deploy",
 } = {}) {
     const repositoryName = normalizeRepository(repository || githubUrl);
     if (!masterUrl) throw new Error("MASTER_URL is required in watch mode");
     if (!token) throw new Error("MASTER_TOKEN is required in watch mode");
     if (!repositoryName) throw new Error("GITHUB_REPOSITORY or a supported GITHUB_URL is required");
 
-    const url = eventStreamUrl(masterUrl, repositoryName, branch);
+    const url = eventStreamUrl(masterUrl, repositoryName, branch, path);
     let lastEventId = "";
     let backoffMs = 1_000;
 
@@ -84,7 +86,7 @@ export async function watchDeployEvents(onDeploy, {
             await consumeEventStream(response.body, event => {
                 lastEventId = String(event.id);
                 onDeploy(event);
-            });
+            }, eventType);
             if (!signal?.aborted) throw new Error("master closed the event stream");
         } catch (error) {
             if (signal?.aborted || error.name === "AbortError") return;

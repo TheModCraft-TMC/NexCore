@@ -1,13 +1,12 @@
 import path from "path";
 import fs from "node:fs";
-import { REPO_PATH, OUTPUT_DIR, GITHUB_BRANCH, DEBUG, state } from "./config.js";
+import { REPO_PATH, OUTPUT_DIR, GITHUB_BRANCH, GITHUB_TOKEN, GITHUB_URL, DEBUG, state } from "./config.js";
 import { c, section, log, spinner, fail, elapsed, debug } from "./ui.js";
 import { run, runLoud, exists } from "./shell.js";
 import { githubHttpsUrl, runGit, runGitSilent } from "./git.js";
 
 // ─── Repository ───────────────────────────────────────────────────────────────
 export function cloneOrPull() {
-    const { GITHUB_URL, GITHUB_TOKEN } = process.env;
     if (!GITHUB_URL || !GITHUB_TOKEN) fail("GITHUB_URL and GITHUB_TOKEN are required");
     let url;
     try { url = githubHttpsUrl(GITHUB_URL); }
