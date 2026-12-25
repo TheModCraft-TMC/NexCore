@@ -201,6 +201,40 @@ git clone https://github.com/owner/site && cd site
 bun install && NODE_ENV=production bun run build
 ```
 
+## Migrating from tmx-exio-build (Spring Boot)
+
+exio built each Spring Boot backend on every server. With 0.10 the NexCore
+master builds it once and replicas only run the jar, on a Java runtime the
+master pins per platform.
+
+1. Add the backend to the master's `BUILD_TARGETS`, e.g.
+   `BUILD_TARGETS='owner/site@main,owner/api@main'`. Check `/health` until its
+   build is `idle` with a release.
+2. Start a replica for it next to the exio container (step 3 above) with
+   `GITHUB_REPOSITORY=owner/api`, `HEALTH_PATH=/actuator/health/readiness`
+   and the application's runtime variables (`SPRING_DATASOURCE_URL`, …).
+   Size the container for two overlapping JVMs.
+3. Switch traffic and remove the exio container (step 4 above).
+
+| exio | NexCore 0.10 | Notes |
+| --- | --- | --- |
+| `REPO_URL` / `GITHUB_URL` | master: `BUILD_TARGETS`; replica: `GITHUB_REPOSITORY` | GitHub over HTTPS with the master's `GITHUB_TOKEN`; SSH remotes and non-GitHub hosts are not supported. |
+| `GITHUB_BRANCH` | `@branch` in `BUILD_TARGETS`; replica `GITHUB_BRANCH` | |
+| `PORT_A` / `PORT_B` | `FRAMEWORK_PORT` | Uses this port and the next one. |
+| `PROXY_PORT` | container port 80 | Map it with `-p`. |
+| `HEALTH_PATH` | `HEALTH_PATH` | Same meaning. |
+| `HEALTH_TIMEOUT_MS` | `READY_TIMEOUT_SECONDS` | |
+| `DRAIN_MS` | fixed | 5 s handover, then up to 30 s graceful stop. |
+| `BUILD_TIMEOUT_MS` | master `BUILD_TIMEOUT_MINUTES` | |
+| `JAVA_BIN`, JDK in the image | automatic | Java version from the project; JRE pinned in the signed manifest. |
+| fixed `-Xms256m -Xmx512m` | `JAVA_OPTS` | Default `-XX:MaxRAMPercentage=40 -XX:+ExitOnOutOfMemoryError`. |
+| `BACKEND_FRAMEWORK` | automatic | Maven is preferred when a repository has both build files. |
+| `NGINX_*`, `DATA_DIR` | managed by the replica image | |
+| `DEPLOY_MODE`, `WATCH_INTERVAL` | removed | Always driven by the master. |
+
+Gradle projects must commit the Gradle wrapper. Maven projects without `mvnw`
+are built with Maven `MAVEN_VERSION`.
+
 ## Troubleshooting
 
 | Log message | Cause | Fix |
@@ -211,6 +245,8 @@ bun install && NODE_ENV=production bun run build
 | `release signature is invalid` | `RELEASE_PUBLIC_KEY` doesn't match the master's key | Copy the key the master prints on start. |
 | `release was built for linux-x64, this replica is linux-arm64` | Architecture mismatch | Run master and replicas on the same architecture. |
 | `release was built for Node module ABI …` | Node major mismatch (custom images) | Use the same Node major on both. |
+| `expected exactly one runnable jar in target` | Multi-module build or extra jars at the root | Produce a single boot jar in `target/` or `build/libs/`. |
+| `release pins no Java runtime for linux-…` | Replica platform missing from the master's `JAVA_DISTRIBUTIONS` | Add the platform on the master and rebuild. |
 | `… build produced no dist/standalone/server.js` (or similar) | Build output not where the preset expects it | Check the build locally; for Next.js see `output: "standalone"`. |
 | `app server exited before listening` | The app crashed on start, often a missing runtime variable | Check the `[app:3000]` log lines; add the variable to the replica. |
 

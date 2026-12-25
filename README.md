@@ -137,6 +137,39 @@ master, because native modules are built there. Mismatches are rejected.
 Upgrading from 0.9 runners or the Node master? Follow the
 [migration guide](docs/migration-0.10.md); sites can be moved one at a time.
 
+### Spring Boot backends
+
+The same master and replicas deploy Spring Boot applications (Maven or Gradle).
+Add the repository to `BUILD_TARGETS` like any other; it is detected by the
+Spring Boot plugin or parent in `pom.xml` / `build.gradle(.kts)`.
+
+- **Build once, run on any CPU.** The master builds the boot jar once. A jar is
+  platform independent, so the same signed package runs on amd64 and arm64
+  replicas.
+- **Java version per project.** The master reads it from the project
+  (`java.version`, `maven.compiler.release`, Gradle toolchains or
+  compatibility settings; default `JAVA_DEFAULT_VERSION`), downloads a matching
+  JDK, and builds with `./mvnw` (or Maven `MAVEN_VERSION` when no wrapper is
+  committed) or `./gradlew` (wrapper required). Tests are skipped
+  (`-DskipTests` / `-x test`); run them in CI.
+- **No Java in any image.** For every platform in `JAVA_DISTRIBUTIONS`
+  (default: Temurin on x64, Zulu on arm64) the master looks up the newest JRE
+  of that version from the vendor's API and writes its URL, SHA-256 and size
+  into the signed manifest. A replica downloads the JRE for its own platform,
+  rejects it unless the hash matches, caches it, and starts the jar on it.
+  Rebuilding picks up the latest JRE patch release automatically.
+- **Zero-downtime swaps.** The new JVM starts on the alternate port with
+  `--server.address=127.0.0.1` and graceful shutdown. Set
+  `HEALTH_PATH=/actuator/health/readiness` so traffic only moves once Spring
+  reports ready. The old JVM gets up to 30 seconds to finish its requests.
+  Two JVMs overlap during a swap, so `JAVA_OPTS` defaults to
+  `-XX:MaxRAMPercentage=40`.
+- **Requests go straight to the app.** No SSR disk cache is used for Spring
+  applications.
+
+The package contains just the boot jar. Multi-module builds must produce
+exactly one runnable jar in `target/` or `build/libs/` at the repository root.
+
 ### Published images
 
 GitHub Actions (`.github/workflows/docker.yml`) tests and builds every push
@@ -201,6 +234,9 @@ state. A replica that is offline fetches the newest package when it reconnects.
 | `BUILD_CONCURRENCY` | master | `2` | Builds running in parallel (different targets). |
 | `BUILD_TIMEOUT_MINUTES` | master | `30` | Per-build time limit. |
 | `BUILD_ENV_*` | master | none | Passed to builds without the prefix, e.g. `BUILD_ENV_NEXT_PUBLIC_API=…`. |
+| `JAVA_DISTRIBUTIONS` | master | `linux-x64=temurin,linux-arm64=zulu` | Java vendor per replica platform; also which platforms Java packages support. |
+| `JAVA_DEFAULT_VERSION` | master | `21` | Java version for projects that do not declare one. |
+| `MAVEN_VERSION` | master | `3.9.16` | Maven for projects without `mvnw`, verified against Maven Central's SHA-512. |
 | `RELEASE_SIGNING_KEY` | master | required with targets | Ed25519 private key (`keygen`). |
 | `RELEASE_RETENTION` | master | `5` | Packages kept per target. |
 | `DATA_DIR` | master | `/var/lib/nexcore` | Workspaces, Bun cache, and packages. Mount a volume. |
@@ -208,6 +244,9 @@ state. A replica that is offline fetches the newest package when it reconnects.
 | `GITHUB_REPOSITORY` | replica | required | Which packages to serve, `owner/repo`. A label only: the replica never contacts GitHub. |
 | `GITHUB_BRANCH` | replica | `main` | Branch to serve. |
 | `FRAMEWORK_PORT` | replica | `3000` | SSR servers alternate between this port and the next one. |
+| `HEALTH_PATH` | replica | unset | HTTP path that must return 2xx before traffic moves (e.g. `/actuator/health/readiness`); otherwise TCP. |
+| `READY_TIMEOUT_SECONDS` | replica | `120` | How long a new release may take to become ready. |
+| `JAVA_OPTS` | replica | `-XX:MaxRAMPercentage=40 -XX:+ExitOnOutOfMemoryError` | JVM options for Java releases. |
 | `DATA_DIR` | replica | `/var/lib/nexcore-replica` | Unpacked releases and state. |
 
 Other runtime variables set on a replica (for example `DATABASE_URL`) are
@@ -318,7 +357,8 @@ Use different values for `MASTER_TOKEN` and `WEBHOOK_SECRET`, store both as depl
 - `nexcore master` / `nexcore replica` run the Go master and replica.
 - `nexcore keygen` prints a release key pair; `nexcore pubkey` derives the
   public key from `RELEASE_SIGNING_KEY`.
-- Run the Go tests with `go test ./...` from the `core` directory.
+- Run the Go tests with `go test ./...` from the `core` directory; add
+  `NEXCORE_NETWORK_TESTS=1` to also download and verify real Temurin and Zulu runtimes.
 
 Run the control-plane tests with `npm test` from the `cli` directory.
 

@@ -47,7 +47,7 @@ FROM node-runtime AS master
 # Bun replaces npm/yarn/pnpm here. Node stays because framework CLIs run on it
 # and replicas run the output on the same Node major (checked per release).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates python3 make g++ \
+    && apt-get install -y --no-install-recommends git ca-certificates python3 make g++ curl unzip \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \

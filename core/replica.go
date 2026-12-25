@@ -34,6 +34,10 @@ type ReplicaConfig struct {
 	NginxDir   string // base.conf, ssr_cache.lua
 	OpenResty  string
 	ConfDir    string
+
+	HealthPath   string        // optional HTTP readiness path (2xx), else TCP
+	ReadyTimeout time.Duration // how long a new release may take to become ready
+	JavaOpts     []string      // JVM options for Java releases
 }
 
 // masterOnly secrets must never reach a replica.
@@ -111,6 +115,17 @@ func LoadReplicaConfig() (*ReplicaConfig, error) {
 	if cfg.Port, err = envInt("FRAMEWORK_PORT", 3000); err != nil {
 		return nil, err
 	}
+	cfg.HealthPath = os.Getenv("HEALTH_PATH")
+	if cfg.HealthPath != "" && !strings.HasPrefix(cfg.HealthPath, "/") {
+		return nil, fmt.Errorf("HEALTH_PATH must start with /")
+	}
+	ready, err := envInt("READY_TIMEOUT_SECONDS", 120)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ReadyTimeout = time.Duration(ready) * time.Second
+	// Two JVMs overlap during a swap, so each gets a share of the memory.
+	cfg.JavaOpts = strings.Fields(envOr("JAVA_OPTS", "-XX:MaxRAMPercentage=40 -XX:+ExitOnOutOfMemoryError"))
 	return cfg, nil
 }
 
@@ -135,14 +150,29 @@ func CheckRelease(r SignedRelease, cfg *ReplicaConfig, current *replicaState, no
 		return m, fmt.Errorf("release id does not match its manifest")
 	case m.Size < 1:
 		return m, fmt.Errorf("release has an invalid size")
-	case m.Platform != PlatformID():
-		return m, fmt.Errorf("release was built for %s, this replica is %s", m.Platform, PlatformID())
 	case FrameworkByID(m.Framework) == nil:
 		return m, fmt.Errorf("release uses unknown framework %q", m.Framework)
 	// A replayed older release (compromised master or proxy) is refused; a
 	// git revert produces a new, newer release.
 	case current != nil && m.Sequence < current.Sequence:
 		return m, fmt.Errorf("release %s is older than the running release", short(m.Commit))
+	}
+	if m.Platform == PlatformJVM {
+		// Platform independent: needs a pinned Java runtime for this platform.
+		if m.Runtime == nil || m.Runtime.Kind != "java" {
+			return m, fmt.Errorf("release has no Java runtime")
+		}
+		pkg, ok := m.Runtime.Packages[PlatformID()]
+		if !ok {
+			return m, fmt.Errorf("release pins no Java runtime for %s", PlatformID())
+		}
+		if err := pkg.Validate(); err != nil {
+			return m, fmt.Errorf("release Java runtime: %w", err)
+		}
+		return m, nil
+	}
+	if m.Platform != PlatformID() {
+		return m, fmt.Errorf("release was built for %s, this replica is %s", m.Platform, PlatformID())
 	}
 	if nodeModules != "" && m.NodeModules != nodeModules {
 		return m, fmt.Errorf("release was built for Node module ABI %s, this replica has %s", m.NodeModules, nodeModules)
@@ -251,10 +281,19 @@ func (r *Replica) Apply(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A Java release brings its pinned runtime; it is downloaded once, checked
+	// against the signed SHA-256, and cached for later releases.
+	javaHome := ""
+	if m.Runtime != nil {
+		pkg := m.Runtime.Packages[PlatformID()]
+		if javaHome, err = EnsureJava(ctx, filepath.Join(r.cfg.DataDir, "runtimes"), pkg); err != nil {
+			return err
+		}
+	}
 	dir := r.runtime.releaseDir(release.ID)
 	if current != nil && current.ID == release.ID && exists(filepath.Join(dir, "app")) {
 		// The replica restarted: serve the verified release already on disk.
-		return r.runtime.Activate(release.ID, m)
+		return r.runtime.Activate(release.ID, m, javaHome)
 	}
 	log.Printf("[replica] signature valid: %s %s (%s, %.1f MB)", r.cfg.Target.Key(), short(m.Commit), m.Framework, float64(m.Size)/1e6)
 
@@ -287,7 +326,7 @@ func (r *Replica) Apply(ctx context.Context) error {
 	if err := os.Rename(staging, dir); err != nil {
 		return err
 	}
-	if err := r.runtime.Activate(release.ID, m); err != nil {
+	if err := r.runtime.Activate(release.ID, m, javaHome); err != nil {
 		os.RemoveAll(dir)
 		return err
 	}

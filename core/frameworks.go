@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -38,6 +39,70 @@ type Framework struct {
 	Detect  func(root string) bool
 	Plan    func(root string) Plan
 	Runtime func(root string, port int) Runtime
+	// Preset names the presets/<dir>/nginx.conf to use (default: ID).
+	Preset string
+	// Java frameworks build with a downloaded JDK and run on a JRE pinned
+	// in the signed manifest; their packages are platform independent.
+	Java bool
+}
+
+func (f *Framework) NginxPreset() string {
+	if f.Preset != "" {
+		return f.Preset
+	}
+	return f.ID
+}
+
+// ─── Spring Boot ──────────────────────────────────────────────────────────────
+
+func fileContains(path, needle string) bool {
+	raw, err := os.ReadFile(path)
+	return err == nil && strings.Contains(string(raw), needle)
+}
+
+var nonBootJar = regexp.MustCompile(`-(plain|sources|javadoc|tests|test-fixtures)\.jar$`)
+
+// FindBootJar returns the single runnable jar in dir (relative to root).
+func FindBootJar(root, dir string) (string, error) {
+	matches, _ := filepath.Glob(filepath.Join(root, dir, "*.jar"))
+	var jars []string
+	for _, m := range matches {
+		if info, err := os.Lstat(m); err == nil && info.Mode().IsRegular() && !nonBootJar.MatchString(m) {
+			rel, _ := filepath.Rel(root, m)
+			jars = append(jars, filepath.ToSlash(rel))
+		}
+	}
+	if len(jars) != 1 {
+		return "", fmt.Errorf("expected exactly one runnable jar in %s, found %d %v", dir, len(jars), jars)
+	}
+	return jars[0], nil
+}
+
+func springPlan(dir string) func(string) Plan {
+	return func(root string) Plan {
+		jar, err := FindBootJar(root, dir)
+		if err != nil {
+			return Plan{Required: []string{dir + "/<one runnable jar>"}}
+		}
+		return Plan{Paths: []string{jar}, Required: []string{jar}}
+	}
+}
+
+// springRuntime runs the jar on loopback with graceful shutdown. "java" is
+// replaced by the replica with the verified JRE plus JAVA_OPTS.
+func springRuntime(dir string) func(string, int) Runtime {
+	return func(root string, port int) Runtime {
+		jar, _ := FindBootJar(root, dir)
+		return Runtime{
+			Command: []string{"java", "-jar", jar,
+				fmt.Sprintf("--server.port=%d", port),
+				"--server.address=127.0.0.1",
+				"--server.shutdown=graceful",
+				"--spring.lifecycle.timeout-per-shutdown-phase=20s",
+			},
+			Env: []string{fmt.Sprintf("SERVER_PORT=%d", port)},
+		}
+	}
 }
 
 func FrameworkByID(id string) *Framework {
@@ -95,8 +160,26 @@ func static(dir string) func(string) Plan {
 
 var withConfigs = []string{"package.json"}
 
-// Order matters: more specific configs first (same order as cli/frameworks.js).
+// Order matters: more specific first. Spring Boot comes first because Spring
+// projects may also carry frontend tooling (e.g. a root vite.config.ts).
 var Frameworks = []Framework{
+	{
+		ID: "spring-maven", Preset: "spring", Java: true,
+		Detect: func(root string) bool {
+			return fileContains(filepath.Join(root, "pom.xml"), "spring-boot")
+		},
+		Plan:    springPlan("target"),
+		Runtime: springRuntime("target"),
+	},
+	{
+		ID: "spring-gradle", Preset: "spring", Java: true,
+		Detect: func(root string) bool {
+			return fileContains(filepath.Join(root, "build.gradle.kts"), "org.springframework.boot") ||
+				fileContains(filepath.Join(root, "build.gradle"), "org.springframework.boot")
+		},
+		Plan:    springPlan("build/libs"),
+		Runtime: springRuntime("build/libs"),
+	},
 	{
 		ID:      "nextjs",
 		Configs: []string{"next.config.js", "next.config.mjs", "next.config.ts"},

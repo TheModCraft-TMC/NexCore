@@ -264,38 +264,18 @@ func (b *Builder) build(parent context.Context, t Target) (SignedRelease, error)
 	}
 	log.Printf("[build] %s: %s @ %s", t.Key(), fw.ID, commit[:12])
 
-	// 2. Install and build with Bun. Bun does not run dependency lifecycle
-	//    scripts unless the project lists them in trustedDependencies.
-	env := b.buildEnv(home)
-	install := []string{"install"}
-	if exists(filepath.Join(src, "bun.lock")) || exists(filepath.Join(src, "bun.lockb")) {
-		install = append(install, "--frozen-lockfile")
+	// 2. Build: Bun for JavaScript frameworks, a pinned JDK for Java ones.
+	var paths []string
+	var runtime *RuntimeSpec
+	platform, nodeModules := PlatformID(), b.nodeModules
+	if fw.Java {
+		paths, runtime, err = b.buildJava(ctx, t, src, home, fw)
+		platform, nodeModules = PlatformJVM, ""
+	} else {
+		paths, err = b.buildNode(ctx, t, src, home, fw)
 	}
-	if err := b.run(ctx, t, src, env, "bun", install...); err != nil {
+	if err != nil {
 		return SignedRelease{}, err
-	}
-	if err := b.run(ctx, t, src, append(env, "NODE_ENV=production"), "bun", "run", "build"); err != nil {
-		return SignedRelease{}, err
-	}
-
-	// 3. Work out what the replica needs; drop dev dependencies if
-	//    node_modules has to ship at all.
-	plan := fw.Plan(src)
-	if plan.Deps {
-		if err := os.RemoveAll(filepath.Join(src, "node_modules")); err != nil {
-			return SignedRelease{}, err
-		}
-		prod := []string{"install", "--production"}
-		if exists(filepath.Join(src, "bun.lock")) || exists(filepath.Join(src, "bun.lockb")) {
-			prod = append(prod, "--frozen-lockfile")
-		}
-		if err := b.run(ctx, t, src, env, "bun", prod...); err != nil {
-			return SignedRelease{}, err
-		}
-	}
-	paths, missing := ResolvePlan(src, plan)
-	if missing != "" {
-		return SignedRelease{}, fmt.Errorf("%s build produced no %s", fw.ID, missing)
 	}
 
 	// 4. Pack, sign, store, announce.
@@ -305,7 +285,9 @@ func (b *Builder) build(parent context.Context, t Target) (SignedRelease, error)
 		os.Remove(incoming)
 		return SignedRelease{}, err
 	}
-	release, err := SignManifest(NewManifest(t, commit, fw.ID, b.nodeModules, sha, size), b.cfg.SigningKey)
+	manifest := NewManifest(t, commit, fw.ID, nodeModules, sha, size)
+	manifest.Platform, manifest.Runtime = platform, runtime
+	release, err := SignManifest(manifest, b.cfg.SigningKey)
 	if err != nil {
 		os.Remove(incoming)
 		return SignedRelease{}, err
@@ -318,4 +300,109 @@ func (b *Builder) build(parent context.Context, t Target) (SignedRelease, error)
 	log.Printf("[build] %s: published %s (%s, %.1f MB, %s) -> %d replica(s)",
 		t.Key(), release.ID[:12], strings.Join(paths, " "), float64(size)/1e6, time.Since(started).Round(time.Second), notified)
 	return release, nil
+}
+
+// buildNode installs and builds with Bun. Bun does not run dependency
+// lifecycle scripts unless the project lists them in trustedDependencies.
+func (b *Builder) buildNode(ctx context.Context, t Target, src, home string, fw *Framework) ([]string, error) {
+	env := b.buildEnv(home)
+	frozen := exists(filepath.Join(src, "bun.lock")) || exists(filepath.Join(src, "bun.lockb"))
+	install := []string{"install"}
+	if frozen {
+		install = append(install, "--frozen-lockfile")
+	}
+	if err := b.run(ctx, t, src, env, "bun", install...); err != nil {
+		return nil, err
+	}
+	if err := b.run(ctx, t, src, append(env, "NODE_ENV=production"), "bun", "run", "build"); err != nil {
+		return nil, err
+	}
+	// Ship production node_modules only when the server imports packages.
+	plan := fw.Plan(src)
+	if plan.Deps {
+		if err := os.RemoveAll(filepath.Join(src, "node_modules")); err != nil {
+			return nil, err
+		}
+		prod := []string{"install", "--production"}
+		if exists(filepath.Join(src, "bun.lock")) || exists(filepath.Join(src, "bun.lockb")) {
+			prod = append(prod, "--frozen-lockfile")
+		}
+		if err := b.run(ctx, t, src, env, "bun", prod...); err != nil {
+			return nil, err
+		}
+	}
+	paths, missing := ResolvePlan(src, plan)
+	if missing != "" {
+		return nil, fmt.Errorf("%s build produced no %s", fw.ID, missing)
+	}
+	return paths, nil
+}
+
+// buildJava builds the boot jar with a verified JDK of the project's Java
+// version and pins a JRE for every replica platform in JAVA_DISTRIBUTIONS.
+func (b *Builder) buildJava(ctx context.Context, t Target, src, home string, fw *Framework) ([]string, *RuntimeSpec, error) {
+	version := DetectJavaVersion(src, b.cfg.JavaDefault)
+	cache := filepath.Join(b.cfg.DataDir, "runtimes")
+	vendor := b.cfg.JavaDistributions[PlatformID()]
+	if vendor == "" {
+		vendor = "temurin"
+	}
+	jdkPackage, err := ResolveJava(ctx, vendor, version, PlatformID(), "jdk")
+	if err != nil {
+		return nil, nil, err
+	}
+	jdk, err := EnsureJava(ctx, cache, jdkPackage)
+	if err != nil {
+		return nil, nil, err
+	}
+	log.Printf("[build] %s: Java %d (%s %s)", t.Key(), version, vendor, jdkPackage.Name)
+
+	env := []string{}
+	for _, entry := range b.buildEnv(home) {
+		if strings.HasPrefix(entry, "PATH=") {
+			entry = "PATH=" + filepath.Join(jdk, "bin") + string(os.PathListSeparator) + strings.TrimPrefix(entry, "PATH=")
+		}
+		env = append(env, entry)
+	}
+	env = append(env, "JAVA_HOME="+jdk, "GRADLE_USER_HOME="+filepath.Join(b.cfg.DataDir, "gradle"))
+
+	switch fw.ID {
+	case "spring-maven":
+		args := []string{"-B", "-ntp", "-Dmaven.repo.local=" + filepath.Join(b.cfg.DataDir, "m2"), "clean", "package", "-DskipTests"}
+		if exists(filepath.Join(src, "mvnw")) {
+			err = b.run(ctx, t, src, env, "sh", append([]string{"./mvnw"}, args...)...)
+		} else {
+			maven, mavenErr := EnsureMaven(ctx, cache, b.cfg.MavenVersion)
+			if mavenErr != nil {
+				return nil, nil, mavenErr
+			}
+			err = b.run(ctx, t, src, env, filepath.Join(maven, "bin", "mvn"), args...)
+		}
+	case "spring-gradle":
+		if !exists(filepath.Join(src, "gradlew")) {
+			return nil, nil, fmt.Errorf("Gradle projects must commit the Gradle wrapper (gradlew)")
+		}
+		err = b.run(ctx, t, src, env, "sh", "./gradlew", "clean", "bootJar", "-x", "test", "--no-daemon")
+	default:
+		err = fmt.Errorf("no Java build for %s", fw.ID)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	dir := map[string]string{"spring-maven": "target", "spring-gradle": "build/libs"}[fw.ID]
+	jar, err := FindBootJar(src, dir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	runtime := &RuntimeSpec{Kind: "java", Version: version, Packages: map[string]JavaPackage{}}
+	for platform, vendor := range b.cfg.JavaDistributions {
+		pkg, err := ResolveJava(ctx, vendor, version, platform, "jre")
+		if err != nil {
+			return nil, nil, err
+		}
+		runtime.Packages[platform] = pkg
+	}
+	return []string{jar}, runtime, nil
 }

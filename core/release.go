@@ -39,6 +39,8 @@ type Manifest struct {
 	CreatedAt   string `json:"createdAt"`
 	SHA256      string `json:"sha256"`
 	Size        int64  `json:"size"`
+	// Runtime pins the Java runtime per replica platform (Java frameworks).
+	Runtime *RuntimeSpec `json:"runtime,omitempty"`
 }
 
 // SignedRelease is what the master stores and serves.

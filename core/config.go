@@ -36,6 +36,27 @@ type Config struct {
 	BuildEnv     []string // BUILD_ENV_FOO=bar is passed to builds as FOO=bar
 	DataDir      string
 	Retention    int
+
+	// Java builds.
+	JavaDefault       int               // when the project does not declare a version
+	JavaDistributions map[string]string // platform -> vendor; also the platforms packaged for
+	MavenVersion      string            // for projects without a Maven wrapper
+}
+
+// ParseJavaDistributions parses "linux-x64=temurin,linux-arm64=zulu".
+func ParseJavaDistributions(raw string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, item := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' }) {
+		platform, vendor, ok := strings.Cut(item, "=")
+		if _, err := vendorArch(platform); !ok || err != nil || (vendor != "temurin" && vendor != "zulu") {
+			return nil, fmt.Errorf("JAVA_DISTRIBUTIONS: %q must be linux-x64|linux-arm64=temurin|zulu", item)
+		}
+		out[platform] = vendor
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("JAVA_DISTRIBUTIONS is empty")
+	}
+	return out, nil
 }
 
 var secretEnv = []string{"MASTER_TOKEN", "WEBHOOK_SECRET", "GITHUB_TOKEN", "RELEASE_SIGNING_KEY"}
@@ -124,6 +145,13 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	cfg.BuildTimeout = time.Duration(timeoutMinutes) * time.Minute
+	if cfg.JavaDefault, err = envInt("JAVA_DEFAULT_VERSION", 21); err != nil {
+		return nil, err
+	}
+	if cfg.JavaDistributions, err = ParseJavaDistributions(envOr("JAVA_DISTRIBUTIONS", "linux-x64=temurin,linux-arm64=zulu")); err != nil {
+		return nil, err
+	}
+	cfg.MavenVersion = envOr("MAVEN_VERSION", "3.9.16")
 
 	if cfg.Targets, err = ParseTargets(os.Getenv("BUILD_TARGETS")); err != nil {
 		return nil, err

@@ -154,7 +154,7 @@ func TestPackExtractRoundTrip(t *testing.T) {
 func TestRenderNginxWithRealTemplates(t *testing.T) {
 	for _, fw := range Frameworks {
 		rt := fw.Runtime("/nonexistent", 3001)
-		conf, err := RenderNginx("../cli/nginx", "../presets", fw.ID, "/data/r/www", 3001, rt.DiskCache)
+		conf, err := RenderNginx("../cli/nginx", "../presets", fw.NginxPreset(), "/data/r/www", 3001, rt.DiskCache)
 		if err != nil {
 			t.Fatalf("%s: %v", fw.ID, err)
 		}
