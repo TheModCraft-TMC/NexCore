@@ -1,3 +1,18 @@
+# Build-once deployment (0.10)
+
+```text
+GitHub push
+  → POST /webhooks/github on the Go master
+  → verify HMAC-SHA256 signature + delivery ID
+  → queue a build for the matching BUILD_TARGET (parallel across targets,
+    collapsed per target)
+  → git fetch → bun install → bun run build → drop dev dependencies
+  → pack runtime output → Ed25519-sign manifest → store in the package registry
+  → release event to replicas (SSE)
+  → replica: verify signature, target, platform, ABI, order → download →
+    verify SHA-256 → unpack safely → start on alternate port → reload OpenResty
+```
+
 # Deployment control plane
 
 ```text

@@ -9,12 +9,24 @@ const NGINX_DIR  = new URL("./nginx", import.meta.url).pathname;
 const CACHE_DIR  = path.join(OUTPUT_DIR, "__ssr_cache__");
 
 // ─── Framework Server ─────────────────────────────────────────────────────────
+// `npx <bin>` would download a package from the registry when the project does
+// not ship it. Run the project's own node_modules/.bin entry instead, and when
+// it is missing let npx fail rather than fetch code at runtime.
+export function resolveServerCommand(root, cmd, args) {
+    if (cmd !== "npx" || !args.length) return { cmd, args };
+    const local = path.join(root, "node_modules", ".bin", args[0]);
+    if (fs.existsSync(local)) return { cmd: local, args: args.slice(1) };
+    return { cmd: "npx", args: ["--no-install", ...args] };
+}
+
 export async function startFrameworkServer(fw) {
     if (state.frameworkProcess) {
         try { process.kill(state.frameworkProcess.pid, "SIGTERM"); } catch {}
     }
 
-    const { cmd, args, env } = fw.core.server.cmd(REPO_PATH, FRAMEWORK_PORT);
+    const preset = fw.core.server.cmd(REPO_PATH, FRAMEWORK_PORT);
+    const { cmd, args } = resolveServerCommand(REPO_PATH, preset.cmd, preset.args);
+    const env = preset.env;
     // Force bind to 127.0.0.1 to match Nginx proxy_pass
     const fullEnv = { ...process.env, ...env, HOST: "127.0.0.1", HOSTNAME: "127.0.0.1" };
 
@@ -29,6 +41,10 @@ export async function startFrameworkServer(fw) {
     });
     state.frameworkProcess.stderr.on("data", d => {
         process.stderr.write(`${c.red}[fw]${c.reset} ${d}`);
+    });
+
+    state.frameworkProcess.on("error", error => {
+        console.error(`\n${c.bRed}✗${c.reset}  Framework server could not start: ${error.message}`);
     });
 
     state.frameworkProcess.on("exit", (code) => {

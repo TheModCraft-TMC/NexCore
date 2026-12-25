@@ -1,79 +1,153 @@
-# Stage 1: Node runtime and CLI preparation
-FROM node:24.22.3-bookworm-slim AS builder
+# Node 24 LTS with the November 2026 security fixes (from v0.9.2).
+# Master and replica must share this Node major: release packages record the
+# module ABI and replicas reject mismatches.
+ARG NODE_IMAGE=node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+# TODO: digest-pin these two like the other images once versions are chosen.
+ARG GO_IMAGE=golang:1.27-bookworm
+ARG BUN_IMAGE=oven/bun:1.3.4-debian
+# OpenResty 1.31.9.1 includes the NGINX 1.31.9 security fixes.
+# https://openresty.org/en/ann-1031009001.html
+ARG OPENRESTY_IMAGE=openresty/openresty:1.31.9.1-1-bookworm-fat@sha256:2ccd2e2c98c6f8d28f9168433410119bdb8ce04e34ba52c26836a435fde94e4e
 
-# Normalize source files used by both runtime targets.
+FROM ${NODE_IMAGE} AS node-runtime
 RUN apt-get update \
     && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends dos2unix \
     && rm -rf /var/lib/apt/lists/*
 
-# Keep npm consistent in the master, runner, and preset manifests.
-RUN npm install -g --ignore-scripts npm@12.2.3
-
-# Copy CLI source
+# Normalize CLI sources without adding dos2unix to either final image.
+FROM node-runtime AS builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends dos2unix \
+    && rm -rf /var/lib/apt/lists/*
 COPY cli/ /app/cli/
-# Fix line endings and make executable
-RUN find /app/cli -type f -exec dos2unix {} + && chmod +x /app/cli/index.js
+RUN find /app/cli -type f -exec dos2unix {} + \
+    && chmod +x /app/cli/index.js
 
-# Lightweight public webhook/event master. Build with: --target master
-FROM builder AS master
-WORKDIR /app
+# ─── Master: Go control plane + Bun build workers ────────────────────────────
+# docker build --target master ...  The only image that holds the GitHub token
+# and the release signing key. It builds, signs, and serves runtime packages.
+# One static Go binary for both roles: `nexcore master` and `nexcore replica`.
+# Runs on the build machine's own architecture and cross-compiles, so
+# multi-arch builds do not run Go (or its tests) under emulation.
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS core-build
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /src/core
+COPY core/go.mod ./
+COPY core/*.go ./
+COPY cli/nginx/ /src/cli/nginx/
+COPY presets/ /src/presets/
+RUN go test ./... \
+    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+       go build -trimpath -ldflags="-s -w" -o /out/nexcore .
+
+FROM ${BUN_IMAGE} AS bun
+
+FROM node-runtime AS master
+# Bun replaces npm/yarn/pnpm here. Node stays because framework CLIs run on it
+# and replicas run the output on the same Node major (checked per release).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates python3 make g++ \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+    && useradd --system --create-home --home-dir /home/nexcore --shell /usr/sbin/nologin nexcore \
+    && mkdir -p /var/lib/nexcore \
+    && chown nexcore:nexcore /var/lib/nexcore
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN ln -s /usr/local/bin/bun /usr/local/bin/bunx \
+    && bun --version && node --version && git --version
+COPY --from=core-build /out/nexcore /usr/local/bin/nexcore
 LABEL org.opencontainers.image.title="NexCore Master" \
-      org.opencontainers.image.version="0.9.2" \
+      org.opencontainers.image.version="0.10.0" \
       org.opencontainers.image.source="https://github.com/GruenerNinja/NexCore"
+USER nexcore
+ENV DATA_DIR=/var/lib/nexcore
+VOLUME /var/lib/nexcore
+EXPOSE 8080
+ENTRYPOINT ["nexcore"]
+CMD ["master"]
+
+# ─── Legacy Node master (webhook relay only) ─────────────────────────────────
+FROM node-runtime AS master-legacy
+RUN rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-*
+WORKDIR /app
+COPY --from=builder /app/cli/ /app/cli/
 EXPOSE 8080
 CMD ["node", "/app/cli/index.js", "master"]
 
-# Local deployment runner.
-# OpenResty 1.31.9.1 includes the NGINX 1.31.9 security fixes.
-# https://openresty.org/en/ann-1031009001.html
-FROM openresty/openresty:1.31.9.1-1-bookworm-fat AS runner
+# ─── Replica: serves signed packages, never builds ───────────────────────────
+# docker build --target replica ...  OpenResty + Node (for SSR apps) + the Go
+# binary. No git, npm, package manager, compiler, or Node CLI; it holds no
+# GitHub token and no signing key. Static sites are served without Node.
+FROM ${OPENRESTY_IMAGE} AS replica
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ca-certificates libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/lib/nexcore-replica
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=core-build /out/nexcore /usr/local/bin/nexcore
+COPY cli/nginx/base.conf cli/nginx/ssr_cache.lua /app/nginx/
+COPY presets/ /app/presets/
+RUN find /app/presets -type f ! -name nginx.conf -delete \
+    && node --version && openresty -v
+LABEL org.opencontainers.image.title="NexCore Replica" \
+      org.opencontainers.image.version="0.10.0" \
+      org.opencontainers.image.source="https://github.com/GruenerNinja/NexCore"
+VOLUME /var/lib/nexcore-replica
+EXPOSE 80
+ENTRYPOINT ["nexcore"]
+CMD ["replica"]
 
-# Set environment variables for pnpm
-ENV PNPM_HOME="/pnpm"
-ENV PATH="$PNPM_HOME:$PATH"
+# Local deployment runner. Keep Bookworm in both bases for binary compatibility.
+FROM ${OPENRESTY_IMAGE} AS runner
+ENV PNPM_HOME="/pnpm" \
+    COREPACK_HOME="/opt/corepack"
+ENV PATH="${PNPM_HOME}:${PATH}"
 
 LABEL authors="TheModCraft" \
       org.opencontainers.image.title="NexCore Runner" \
-      org.opencontainers.image.version="0.9.2" \
+      org.opencontainers.image.version="0.10.0" \
       org.opencontainers.image.source="https://github.com/GruenerNinja/NexCore"
 
-# Reuse the pinned Node LTS runtime instead of installing it through a remote
-# setup script.
-COPY --from=builder /usr/local/bin/ /usr/local/bin/
-COPY --from=builder /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-runtime /usr/local/lib/node_modules/npm/ /usr/local/lib/node_modules/npm/
+RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
-# Install build tools and current package managers.
-RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    git \
-    bash \
-    python3 \
-    make \
-    g++ \
-    ca-certificates \
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
+        git bash python3 make g++ ca-certificates libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN rm -f /usr/local/bin/yarn /usr/local/bin/yarnpkg /usr/local/bin/pnpm /usr/local/bin/pnpx \
-    && npm install -g --ignore-scripts corepack@0.36.0 serve@14.2.8 \
+RUN npm install --global --ignore-scripts npm@12.2.3 corepack@0.36.0 \
     && corepack enable \
-    && corepack prepare pnpm@11.28.13 --activate \
-    && corepack prepare yarn@1.22.22 --activate \
-    && node --version \
+    && corepack install --global pnpm@12.15.0 yarn@1.22.22 \
+    && npm cache clean --force
+
+# Install serve from a lockfile (serve 14.2.8 with compression 1.8.2). npm
+# 12.2.3 already bundles patched undici 6.29.1 and ip-address 10.7.5, so the
+# earlier replacement of npm's bundled copies is no longer needed.
+COPY runtime-tools/package.json runtime-tools/package-lock.json /opt/nexcore-tooling/
+RUN npm ci --prefix /opt/nexcore-tooling --omit=dev --ignore-scripts \
+    && ln -s /opt/nexcore-tooling/node_modules/serve/build/main.js /usr/local/bin/serve \
+    && node -e 'const p = require("/opt/nexcore-tooling/node_modules/compression/package.json"); if (p.version !== "1.8.2") throw new Error("Unexpected compression version: " + p.version)' \
+    && npm cache clean --force
+
+WORKDIR /app
+COPY --from=builder /app/cli/ /app/cli/
+RUN ln -s /app/cli/index.js /usr/local/bin/nextcli
+COPY presets/ /app/presets/
+
+RUN node --version \
     && npm --version \
     && pnpm --version \
     && yarn --version \
-    && serve --version
-
-WORKDIR /app
-
-# Copy CLI from builder stage
-COPY --from=builder /app/cli/ /app/cli/
-# Create symlink for CLI
-RUN ln -s /app/cli/index.js /usr/local/bin/nextcli
-
-# Copy presets
-COPY ./presets /app/presets
+    && serve --version \
+    && openresty -v
 
 EXPOSE 80
-
 CMD ["nextcli", "watch"]

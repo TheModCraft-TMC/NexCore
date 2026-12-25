@@ -88,5 +88,5 @@ if (command === "master") {
         }
     }
 } else {
-    fail(`Unknown command: ${command}. Expected master, watch, or build.`);
+    fail(`Unknown command: ${command}. Expected master, watch, or build. Replicas run the Go binary: nexcore replica.`);
 }

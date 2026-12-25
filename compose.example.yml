@@ -1,3 +1,9 @@
+# Build once on the master, serve signed packages on replicas.
+#
+#   docker run --rm nexcore-master keygen     # prints RELEASE_SIGNING_KEY / RELEASE_PUBLIC_KEY
+#
+# In production the replicas run on other hosts and only need the `site`
+# service below with MASTER_URL pointing at the master.
 services:
   master:
     build:
@@ -6,6 +12,13 @@ services:
     environment:
       MASTER_TOKEN: ${MASTER_TOKEN:?set MASTER_TOKEN}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET}
+      # Only the master holds these two.
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?set GITHUB_TOKEN}
+      RELEASE_SIGNING_KEY: ${RELEASE_SIGNING_KEY:?set RELEASE_SIGNING_KEY}
+      BUILD_TARGETS: ${BUILD_TARGETS:?set BUILD_TARGETS, e.g. owner/site@main}
+      BUILD_CONCURRENCY: ${BUILD_CONCURRENCY:-2}
+    volumes:
+      - nexcore-data:/var/lib/nexcore
     ports:
       - "8080:8080"
     restart: unless-stopped
@@ -13,15 +26,21 @@ services:
   site:
     build:
       context: .
-      target: runner
+      target: replica
     depends_on:
       - master
     environment:
       MASTER_URL: http://master:8080
       MASTER_TOKEN: ${MASTER_TOKEN:?set MASTER_TOKEN}
-      GITHUB_URL: ${GITHUB_URL:?set GITHUB_URL}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:?set GITHUB_TOKEN}
+      RELEASE_PUBLIC_KEY: ${RELEASE_PUBLIC_KEY:?set RELEASE_PUBLIC_KEY}
+      GITHUB_REPOSITORY: ${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY, e.g. owner/site}
       GITHUB_BRANCH: ${GITHUB_BRANCH:-main}
+    volumes:
+      - nexcore-site:/var/lib/nexcore-replica
     ports:
       - "8081:80"
     restart: unless-stopped
+
+volumes:
+  nexcore-data:
+  nexcore-site:

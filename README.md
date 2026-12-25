@@ -18,7 +18,141 @@ GitHub ── signed POST /webhooks/github ──▶ NexCore master
 
 The master routes each push by `repository.full_name` and branch. All connected instances subscribed to the same repository and branch are notified. Event IDs are retained in a bounded in-memory history so a reconnecting runner can receive pushes it missed during a short network interruption.
 
-## Run the master
+## Build once, serve everywhere (0.10)
+
+The recommended setup builds each push exactly once, on the master, and ships a
+signed runtime package to every replica. No Docker image is built per site and
+replicas never clone, install, or build anything.
+
+```text
+GitHub ── signed webhook ──▶ master (Go)
+                              ├─ build queue (BUILD_CONCURRENCY parallel builds)
+                              ├─ git clone ─▶ bun install ─▶ bun run build ─▶ prune dev deps
+                              ├─ pack runtime output, sign with Ed25519
+                              └─ package registry (last RELEASE_RETENTION per target)
+                                        │  release event (SSE) + download
+                     ┌──────────────────┼──────────────────┐
+                     ▼                  ▼                  ▼
+                 replica A          replica B          replica C   (Go)
+        verify signature + hash, unpack, start on the alternate port,
+        reload OpenResty, stop the old release: zero-downtime swaps
+```
+
+Both roles are the same static Go binary (`core/`, standard library only):
+`nexcore master` and `nexcore replica`. Node remains on replicas only to run
+SSR application servers; static sites are served without it.
+
+Security properties:
+
+- `GITHUB_TOKEN` and `RELEASE_SIGNING_KEY` exist only on the master. Replicas
+  refuse to start if either is set.
+- NexCore secrets are removed from the environment at startup, so dependency
+  install scripts, application builds, and SSR servers never see them. The git
+  auth header goes through git's environment config, not its command line.
+- Bun does not run dependency lifecycle scripts unless the project lists them in
+  `trustedDependencies`.
+- Replicas pin `RELEASE_PUBLIC_KEY`. A package is rejected unless its manifest
+  signature is valid, its SHA-256 and size match, it targets this replica's
+  repository/branch, platform and Node module ABI, and it is not older than the
+  running release. A compromised network path or proxy cannot inject code.
+- Packages contain the build output and the runtime code it needs, never the
+  source tree, `.git`, build caches, or dev dependencies. Next.js `standalone`,
+  Nuxt/SolidStart `.output`, and static sites ship without `node_modules`;
+  Next.js without `standalone`, Remix, and Angular SSR ship production
+  dependencies only.
+- The replica image contains no git, npm, package manager, compiler, or Node
+  CLI. SSR commands run the package's own binaries; nothing is downloaded at
+  runtime. Packages are unpacked by Go code that rejects absolute paths, `..`,
+  device files, and symlinks leaving the release directory.
+- Each release gets its own directory and web root; a rejected or failing
+  release never replaces the one being served.
+
+Because the master builds and holds the signing key, it is the component to
+protect most: keep its webhook port behind HTTPS and an allowlist of GitHub's
+webhook IP ranges where possible, and rotate `RELEASE_SIGNING_KEY` (redeploying
+replicas with the new public key) if the master is ever compromised.
+
+Replicas must run on the same CPU architecture and Node major version as the
+master, because native modules are built there. Mismatches are rejected.
+
+### Published images
+
+GitHub Actions (`.github/workflows/docker.yml`) tests and builds every push
+for `linux/amd64` and `linux/arm64`, with SBOM and provenance attestations:
+
+| Image | Role |
+| --- | --- |
+| `themodcrafttmc/nexcore-master` | Go master: webhooks, Bun builds, package registry |
+| `themodcrafttmc/nexcore-replica` | Go replica: serves signed packages |
+| `themodcrafttmc/nexcore` | Legacy building runner |
+
+`main` publishes `:edge` and `:sha-<commit>`; a `vX.Y.Z` tag publishes
+`:X.Y.Z`, `:X.Y` and `:latest`. Pull requests are built but not pushed.
+
+### Set up
+
+```sh
+docker build --target master  -t nexcore-master .
+docker build --target replica -t nexcore-replica .
+docker run --rm nexcore-master keygen   # or: go run ./core keygen
+```
+
+Master (one per installation):
+
+```sh
+docker run --name nexcore-master -p 8080:8080 -v nexcore-data:/var/lib/nexcore \
+  -e MASTER_TOKEN='<replica-connection-secret>' \
+  -e WEBHOOK_SECRET='<github-webhook-secret>' \
+  -e GITHUB_TOKEN='<github-token>' \
+  -e RELEASE_SIGNING_KEY='<from keygen>' \
+  -e BUILD_TARGETS='owner/site@main,owner/docs@main' \
+  nexcore-master
+```
+
+Replica (any number, per target):
+
+```sh
+docker run --name nexcore-site -p 80:80 -v nexcore-site:/var/lib/nexcore-replica \
+  -e MASTER_URL='https://deploy.example.com' \
+  -e MASTER_TOKEN='<replica-connection-secret>' \
+  -e RELEASE_PUBLIC_KEY='<from keygen>' \
+  -e GITHUB_REPOSITORY='owner/site' \
+  -e GITHUB_BRANCH='main' \
+  nexcore-replica
+```
+
+On startup the master builds every target that has no package yet; afterwards
+each push builds once. Pushes arriving during a build of the same target
+collapse into one follow-up build. `GET /health` shows each target's build
+state. A replica that is offline fetches the newest package when it reconnects.
+
+| Variable | Used by | Default | Purpose |
+| --- | --- | --- | --- |
+| `BUILD_TARGETS` | master | empty | `owner/repo[@branch]` list to build. Empty: relay deploy events only. |
+| `BUILD_CONCURRENCY` | master | `2` | Builds running in parallel (different targets). |
+| `BUILD_TIMEOUT_MINUTES` | master | `30` | Per-build time limit. |
+| `BUILD_ENV_*` | master | none | Passed to builds without the prefix, e.g. `BUILD_ENV_NEXT_PUBLIC_API=…`. |
+| `RELEASE_SIGNING_KEY` | master | required with targets | Ed25519 private key (`keygen`). |
+| `RELEASE_RETENTION` | master | `5` | Packages kept per target. |
+| `DATA_DIR` | master | `/var/lib/nexcore` | Workspaces, Bun cache, and packages. Mount a volume. |
+| `RELEASE_PUBLIC_KEY` | replica | required | Public key printed by `keygen` and by the master on startup. |
+| `GITHUB_REPOSITORY` | replica | required | Target to serve, `owner/repo`. |
+| `GITHUB_BRANCH` | replica | `main` | Branch to serve. |
+| `FRAMEWORK_PORT` | replica | `3000` | SSR servers alternate between this port and the next one. |
+| `DATA_DIR` | replica | `/var/lib/nexcore-replica` | Unpacked releases and state. |
+
+Other runtime variables set on a replica (for example `DATABASE_URL`) are
+passed to the application server; NexCore's own secrets are removed first.
+
+Build scripts run with Bun and without npm in the master image; scripts that
+call `npm run …` or `npx …` internally should use `bun run …` / `bunx …`.
+
+The Node master (`nextcli master`, image target `master-legacy`) and the
+building `runner` remain available for gradual migration.
+
+## Run the legacy master and runners
+
+### Run the master
 
 Generate two independent random secrets:
 
@@ -30,12 +164,12 @@ openssl rand -hex 32
 Build and start the public master:
 
 ```sh
-docker build --target master -t nexcore-master .
-docker run --name nexcore-master \
+docker build --target master-legacy -t nexcore-master-legacy .
+docker run --name nexcore-master-legacy \
   -p 8080:8080 \
   -e MASTER_TOKEN='<runner-connection-secret>' \
   -e WEBHOOK_SECRET='<github-webhook-secret>' \
-  nexcore-master
+  nexcore-master-legacy
 ```
 
 Expose port 8080 through HTTPS, then create a GitHub repository or organization webhook with:
@@ -47,7 +181,7 @@ Expose port 8080 through HTTPS, then create a GitHub repository or organization 
 
 `GET /health` returns the master status and current connection count. The webhook is accepted only when its HMAC-SHA256 signature is valid. Duplicate GitHub delivery IDs are ignored.
 
-## Run local instances
+### Run local instances
 
 Pull the published runner (AMD64 and ARM64):
 
@@ -112,8 +246,40 @@ Use different values for `MASTER_TOKEN` and `WEBHOOK_SECRET`, store both as depl
 - `nextcli master` starts the webhook/event master.
 - `nextcli watch` performs an initial deploy, then uses master events or legacy polling according to `DEPLOY_MODE`.
 - `nextcli build` performs one deploy and exits the watcher path.
+- `nexcore master` / `nexcore replica` run the Go master and replica.
+- `nexcore keygen` prints a release key pair; `nexcore pubkey` derives the
+  public key from `RELEASE_SIGNING_KEY`.
+- Run the Go tests with `go test ./...` from the `core` directory.
 
 Run the control-plane tests with `npm test` from the `cli` directory.
+
+## Runtime tool updates
+
+The images pin Node 24.22.3 LTS and OpenResty `1.31.9.1-1-bookworm-fat` (NGINX
+1.31.9 security fixes), both by digest, and apply Debian package updates during
+builds. Rebuild with `--pull --no-cache` to pick up current Debian security
+fixes; update the Dockerfile arguments explicitly when selecting a newer image.
+
+The runner pins npm 12.2.3, Corepack 0.36.0, pnpm 12.15.0 and Yarn Classic
+1.22.22 (kept for existing `yarn.lock` compatibility). npm 12.2.3 bundles the
+patched undici 6.29.1 and ip-address 10.7.5. `runtime-tools/` installs serve
+14.2.8 with compression 1.8.2 from a lockfile. The master image has no npm and
+builds with Bun; the replica image has no package manager at all.
+
+To refresh and check the tool dependencies using Node 24.22.1 or newer:
+
+```sh
+npm install --prefix runtime-tools --package-lock-only --ignore-scripts
+npm ci --prefix runtime-tools --omit=dev --ignore-scripts
+npm audit --prefix runtime-tools --omit=dev
+npm test --prefix cli
+(cd core && go test ./...)
+```
+
+NexCore's CLI and presets declare no application dependencies. Applications
+built by NexCore retain their own dependency manifests and lockfiles and need
+their own security updates. A clean npm audit does not cover Debian packages,
+OpenResty, or undisclosed vulnerabilities; scan the rebuilt images as well.
 
 See [dependency security status](docs/dependency-security.md) for current tool
 versions, pending upstream fixes, and commands to rebuild with security updates.

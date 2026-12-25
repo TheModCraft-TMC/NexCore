@@ -6,6 +6,25 @@ The CLI and nine framework presets declare no production or development npm
 dependencies. NexCore's own third-party JavaScript tools are installed by the
 Dockerfile; deployed applications retain their own manifests and lockfiles.
 
+## 0.10.0 (merge of 0.9.1 and 0.9.2)
+
+Checked 2026-12-25 against the npm registry and Docker Hub.
+
+| Tool | 0.10.0 pin | Notes |
+| --- | --- | --- |
+| Node.js | 24.22.3 LTS, digest-pinned | Shared by master, replica and runner images |
+| OpenResty | 1.31.9.1-1-bookworm-fat, digest-pinned | amd64 and arm64 |
+| npm (runner, manifests) | 12.2.3 | Bundles undici 6.29.1 and ip-address 10.7.5; the 0.9.1 replacement of these bundled copies was removed because it would now downgrade ip-address |
+| serve (runner) | 14.2.8 via `runtime-tools/` lockfile | compression 1.8.2; `npm audit` reports 0 vulnerabilities |
+| pnpm (runner) | 12.15.0 | Newer releases exist: 12.30.1, and 11.29.1 on the 11 line |
+| Corepack | 0.36.0 | 0.37.0 available |
+| Bun (master) | 1.3.4 | Not yet digest-pinned |
+| Go (build only) | 1.27 | Not yet digest-pinned; the binary uses only the standard library |
+
+The master image contains no npm (builds use Bun) and the replica image contains
+no package manager, so the bundled glob/minimatch findings below only affect
+the legacy runner.
+
 ## Updates
 
 | Tool | Previous | Updated |
