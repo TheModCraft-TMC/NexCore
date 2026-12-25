@@ -69,7 +69,9 @@ type BuilderInfo struct {
 	Platform string   `json:"platform"`
 	Kinds    []string `json:"kinds"`
 	LastSeen string   `json:"lastSeen"`
-	seen     time.Time
+	// WaitSeconds is how long a claim may wait for a job (1–25, default 25).
+	WaitSeconds int `json:"waitSeconds,omitempty"`
+	seen        time.Time
 }
 
 type Dispatcher struct {
@@ -260,7 +262,12 @@ func (d *Dispatcher) handleClaim(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if spec := d.claim(b, 25*time.Second, r.Context().Done()); spec != nil {
+	wait := 25 * time.Second
+	if b.WaitSeconds >= 1 && b.WaitSeconds < 25 {
+		wait = time.Duration(b.WaitSeconds) * time.Second
+	}
+	b.WaitSeconds = 0
+	if spec := d.claim(b, wait, r.Context().Done()); spec != nil {
 		writeJSON(w, http.StatusOK, spec)
 		return
 	}
@@ -347,7 +354,41 @@ func truncate(s string, n int) string {
 	return s
 }
 
+// DemandJob is a job as seen by a scaler: what kind of builder it needs.
+type DemandJob struct {
+	Kind     string `json:"kind"`
+	Platform string `json:"platform"`
+	Native   bool   `json:"native"`
+	State    string `json:"state"` // queued or building
+	Builder  string `json:"builder,omitempty"`
+}
+
+// Demand is what scalers read to decide how many builders to start.
+type Demand struct {
+	Jobs     []DemandJob   `json:"jobs"`
+	Builders []BuilderInfo `json:"builders"`
+}
+
+func (d *Dispatcher) Demand() Demand {
+	demand := Demand{Jobs: []DemandJob{}, Builders: d.Builders()}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, j := range d.jobs {
+		if j.state == "queued" || j.state == "building" {
+			demand.Jobs = append(demand.Jobs, DemandJob{Kind: j.spec.Kind, Platform: j.spec.Platform, Native: j.spec.Native, State: j.state, Builder: j.builder})
+		}
+	}
+	return demand
+}
+
+func (d *Dispatcher) handleDemand(w http.ResponseWriter, r *http.Request) {
+	if d.builderAuthorized(w, r) {
+		writeJSON(w, http.StatusOK, d.Demand())
+	}
+}
+
 func (d *Dispatcher) Routes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /builders/demand", d.handleDemand)
 	mux.HandleFunc("POST /builders/claim", d.handleClaim)
 	mux.HandleFunc("GET /builders/jobs/{id}/source", d.handleSource)
 	mux.HandleFunc("POST /builders/jobs/{id}/result", d.handleResult)

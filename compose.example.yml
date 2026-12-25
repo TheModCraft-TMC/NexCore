@@ -1,13 +1,14 @@
-# Master + builders + one replica on one host. In production the builders and
-# replicas usually run elsewhere; they only need to reach MASTER_URL.
+# Master + scaler + one replica on one host. The scaler starts one-job builder
+# containers on demand (sharing one cache volume); replicas usually run on other
+# hosts and only need to reach MASTER_URL.
 #
 #   docker run --rm themodcrafttmc/nexcore:master-latest keygen
 #
-# Secrets: MASTER_TOKEN (replicas), BUILDER_TOKEN (builders), WEBHOOK_SECRET,
+# Secrets: MASTER_TOKEN (replicas), BUILDER_TOKEN (scaler/builders), WEBHOOK_SECRET,
 # GITHUB_TOKEN and RELEASE_SIGNING_KEY (master only). Use distinct values.
 services:
   master:
-    build: { context: ., target: master }
+    image: themodcrafttmc/nexcore:master-latest
     environment:
       MASTER_TOKEN: ${MASTER_TOKEN:?set MASTER_TOKEN}
       BUILDER_TOKEN: ${BUILDER_TOKEN:?set BUILDER_TOKEN}
@@ -16,40 +17,35 @@ services:
       RELEASE_SIGNING_KEY: ${RELEASE_SIGNING_KEY:?set RELEASE_SIGNING_KEY}
       BUILD_TARGETS: ${BUILD_TARGETS:?set BUILD_TARGETS, e.g. owner/site@main,owner/api@main}
       # Platforms your replicas run on. Native builds (Node SSR, Rust) need a
-      # builder of each platform; Go cross-compiles, Java and static sites are portable.
-      REPLICA_PLATFORMS: ${REPLICA_PLATFORMS:-linux-x64,linux-arm64}
+      # builder (or scaler) on each platform; Go cross-compiles, Java and
+      # static sites are portable.
+      REPLICA_PLATFORMS: ${REPLICA_PLATFORMS:-linux-x64}
     volumes:
       - nexcore-data:/var/lib/nexcore
     ports:
       - "8080:8080"
+    networks: [nexcore]
     restart: unless-stopped
 
-  # Builders hold only BUILDER_TOKEN. Run the kinds you need; scale with replicas.
-  builder-node:
-    build: { context: ., target: builder-node }
-    environment: &builder
+  # Starts builders as jobs arrive: one container per job, removed afterwards.
+  # The Docker socket is root on this host: the scaler serves nothing and holds
+  # only BUILDER_TOKEN. Run one scaler per builder host.
+  scaler:
+    image: themodcrafttmc/nexcore:scaler-latest
+    environment:
       MASTER_URL: http://master:8080
       BUILDER_TOKEN: ${BUILDER_TOKEN:?set BUILDER_TOKEN}
-    volumes: [builder-node-cache:/var/lib/nexcore-builder]
-    restart: unless-stopped
-  builder-java:
-    build: { context: ., target: builder-java }
-    environment: *builder
-    volumes: [builder-java-cache:/var/lib/nexcore-builder]
-    restart: unless-stopped
-  builder-go:
-    build: { context: ., target: builder-go }
-    environment: *builder
-    volumes: [builder-go-cache:/var/lib/nexcore-builder]
-    restart: unless-stopped
-  builder-rust:
-    build: { context: ., target: builder-rust }
-    environment: *builder
-    volumes: [builder-rust-cache:/var/lib/nexcore-builder]
+      SCALER_MAX: ${SCALER_MAX:-node=2,java=1,go=1,rust=1}
+      SCALER_NETWORK: nexcore
+      SCALER_CACHE_VOLUME: nexcore-builder-cache
+      SCALER_IMAGE: themodcrafttmc/nexcore:builder-{kind}-latest
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [nexcore]
     restart: unless-stopped
 
   site:
-    build: { context: ., target: replica }
+    image: themodcrafttmc/nexcore:replica-latest
     environment:
       MASTER_URL: http://master:8080
       MASTER_TOKEN: ${MASTER_TOKEN:?set MASTER_TOKEN}
@@ -60,12 +56,35 @@ services:
       - nexcore-site:/var/lib/nexcore-replica
     ports:
       - "8081:80"
+    networks: [nexcore]
     restart: unless-stopped
+
+  # Alternative without a scaler: always-on builders sharing the same cache.
+  #   docker compose --profile static-builders up -d
+  builder-node:
+    profiles: [static-builders]
+    image: themodcrafttmc/nexcore:builder-node-latest
+    environment: &builder
+      MASTER_URL: http://master:8080
+      BUILDER_TOKEN: ${BUILDER_TOKEN:?set BUILDER_TOKEN}
+      BUILDER_CACHE_DIR: /var/lib/nexcore-cache
+    volumes: [nexcore-builder-cache:/var/lib/nexcore-cache]
+    networks: [nexcore]
+    restart: unless-stopped
+  builder-java:
+    profiles: [static-builders]
+    image: themodcrafttmc/nexcore:builder-java-latest
+    environment: *builder
+    volumes: [nexcore-builder-cache:/var/lib/nexcore-cache]
+    networks: [nexcore]
+    restart: unless-stopped
+
+networks:
+  nexcore:
+    name: nexcore
 
 volumes:
   nexcore-data:
   nexcore-site:
-  builder-node-cache:
-  builder-java-cache:
-  builder-go-cache:
-  builder-rust-cache:
+  nexcore-builder-cache:
+    name: nexcore-builder-cache
