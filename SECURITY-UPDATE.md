@@ -1,5 +1,10 @@
 # Security update: 0.9.1
 
+> **Historical.** These pins were superseded in 0.10.0 when this work was merged
+> with v0.9.2 (Node 24.22.3 LTS, OpenResty 1.31.9.1-1, npm 12.2.3, serve 14.2.8;
+> npm's bundled undici/ip-address are now patched upstream). See
+> [docs/dependency-security.md](docs/dependency-security.md) for the current state.
+
 Checked on 2026-10-26. Docker Compose files were left unchanged.
 
 Published runner tags: `themodcrafttmc/nexcore:0.9.1` and

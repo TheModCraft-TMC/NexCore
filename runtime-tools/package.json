@@ -2,14 +2,12 @@
   "name": "nexcore-runtime-tools",
   "private": true,
   "type": "module",
-  "packageManager": "npm@12.2.1",
+  "packageManager": "npm@12.2.3",
   "engines": {
     "node": ">=24.22.1"
   },
   "dependencies": {
-    "ip-address": "10.7.4",
-    "undici": "6.29.1",
-    "serve": "14.2.6"
+    "serve": "14.2.8"
   },
   "overrides": {
     "serve": {

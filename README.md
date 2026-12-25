@@ -183,6 +183,12 @@ Expose port 8080 through HTTPS, then create a GitHub repository or organization 
 
 ### Run local instances
 
+Pull the published runner (AMD64 and ARM64):
+
+```sh
+docker pull themodcrafttmc/nexcore:0.9.2
+```
+
 Build the runner image:
 
 ```sh
@@ -249,20 +255,16 @@ Run the control-plane tests with `npm test` from the `cli` directory.
 
 ## Runtime tool updates
 
-The images pin Node 26.12.1 Current and OpenResty `1.31.1.1-5-bookworm-fat`,
-and apply Debian package updates during builds. Rebuild with `--pull --no-cache`
-to pick up current Debian security fixes. Base images are digest-pinned; update
-their Dockerfile arguments explicitly when selecting a newer image.
+The images pin Node 24.22.3 LTS and OpenResty `1.31.9.1-1-bookworm-fat` (NGINX
+1.31.9 security fixes), both by digest, and apply Debian package updates during
+builds. Rebuild with `--pull --no-cache` to pick up current Debian security
+fixes; update the Dockerfile arguments explicitly when selecting a newer image.
 
-The Dockerfile pins npm 12.2.1 and Corepack 0.36.0.
-`runtime-tools/package.json` and its lockfile pin serve 14.2.6 and the security
-patches used by the runner. The serve override selects compression 1.8.2 to fix
-CVE-2026-87776 (a response-close memory leak). Keep this override until serve
-updates its pinned dependency. The runner also replaces npm's bundled
-undici and ip-address with locked versions 6.29.1 and 10.7.4, respectively,
-to fix CVE-2026-109924, CVE-2026-109869, and CVE-2026-111997. The master
-removes unused package managers. Corepack prepares pnpm 12.15.0 and Yarn Classic
-1.22.22; Yarn stays on Classic for existing `yarn.lock` compatibility.
+The runner pins npm 12.2.3, Corepack 0.36.0, pnpm 12.15.0 and Yarn Classic
+1.22.22 (kept for existing `yarn.lock` compatibility). npm 12.2.3 bundles the
+patched undici 6.29.1 and ip-address 10.7.5. `runtime-tools/` installs serve
+14.2.8 with compression 1.8.2 from a lockfile. The master image has no npm and
+builds with Bun; the replica image has no package manager at all.
 
 To refresh and check the tool dependencies using Node 24.22.1 or newer:
 
@@ -271,9 +273,13 @@ npm install --prefix runtime-tools --package-lock-only --ignore-scripts
 npm ci --prefix runtime-tools --omit=dev --ignore-scripts
 npm audit --prefix runtime-tools --omit=dev
 npm test --prefix cli
+(cd core && go test ./...)
 ```
 
 NexCore's CLI and presets declare no application dependencies. Applications
-cloned by a runner retain their own dependency manifests and lockfiles and need
+built by NexCore retain their own dependency manifests and lockfiles and need
 their own security updates. A clean npm audit does not cover Debian packages,
 OpenResty, or undisclosed vulnerabilities; scan the rebuilt images as well.
+
+See [dependency security status](docs/dependency-security.md) for current tool
+versions, pending upstream fixes, and commands to rebuild with security updates.

@@ -1,9 +1,13 @@
-# Latest verified Current release. Override NODE_IMAGE to use patched Node 24 LTS.
-ARG NODE_IMAGE=node:26.12.1-bookworm-slim@sha256:28147155d47dc31abe0a46e0d12b59b2fb3d0a2dcc5dc65fce76a074180b16fe
-# TODO: digest-pin these two like the images above once versions are chosen.
+# Node 24 LTS with the November 2026 security fixes (from v0.9.2).
+# Master and replica must share this Node major: release packages record the
+# module ABI and replicas reject mismatches.
+ARG NODE_IMAGE=node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+# TODO: digest-pin these two like the other images once versions are chosen.
 ARG GO_IMAGE=golang:1.27-bookworm
 ARG BUN_IMAGE=oven/bun:1.3.4-debian
-ARG OPENRESTY_IMAGE=openresty/openresty:1.31.1.1-5-bookworm-fat@sha256:95acfebf0811609688858004183e2ead7133f883855f6c07b2d064cbbdde26f2
+# OpenResty 1.31.9.1 includes the NGINX 1.31.9 security fixes.
+# https://openresty.org/en/ann-1031009001.html
+ARG OPENRESTY_IMAGE=openresty/openresty:1.31.9.1-1-bookworm-fat@sha256:2ccd2e2c98c6f8d28f9168433410119bdb8ce04e34ba52c26836a435fde94e4e
 
 FROM ${NODE_IMAGE} AS node-runtime
 RUN apt-get update \
@@ -105,7 +109,7 @@ ENV PATH="${PNPM_HOME}:${PATH}"
 
 LABEL authors="TheModCraft" \
       org.opencontainers.image.title="NexCore Runner" \
-      org.opencontainers.image.version="0.9.1" \
+      org.opencontainers.image.version="0.10.0" \
       org.opencontainers.image.source="https://github.com/GruenerNinja/NexCore"
 
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
@@ -119,20 +123,18 @@ RUN apt-get update \
         git bash python3 make g++ ca-certificates libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install --global --ignore-scripts npm@12.2.1 corepack@0.36.0 \
+RUN npm install --global --ignore-scripts npm@12.2.3 corepack@0.36.0 \
     && corepack enable \
     && corepack install --global pnpm@12.15.0 yarn@1.22.22 \
     && npm cache clean --force
 
-# Install serve from a lockfile so its vulnerable compression dependency can
-# be overridden. A global `npm install serve` ignores this project's overrides.
+# Install serve from a lockfile (serve 14.2.8 with compression 1.8.2). npm
+# 12.2.3 already bundles patched undici 6.29.1 and ip-address 10.7.5, so the
+# earlier replacement of npm's bundled copies is no longer needed.
 COPY runtime-tools/package.json runtime-tools/package-lock.json /opt/nexcore-tooling/
 RUN npm ci --prefix /opt/nexcore-tooling --omit=dev --ignore-scripts \
     && ln -s /opt/nexcore-tooling/node_modules/serve/build/main.js /usr/local/bin/serve \
     && node -e 'const p = require("/opt/nexcore-tooling/node_modules/compression/package.json"); if (p.version !== "1.8.2") throw new Error("Unexpected compression version: " + p.version)' \
-    && rm -rf /usr/local/lib/node_modules/npm/node_modules/ip-address /usr/local/lib/node_modules/npm/node_modules/undici \
-    && ln -s /opt/nexcore-tooling/node_modules/ip-address /usr/local/lib/node_modules/npm/node_modules/ip-address \
-    && ln -s /opt/nexcore-tooling/node_modules/undici /usr/local/lib/node_modules/npm/node_modules/undici \
     && npm cache clean --force
 
 WORKDIR /app
