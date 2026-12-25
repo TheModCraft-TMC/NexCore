@@ -80,14 +80,21 @@ master, because native modules are built there. Mismatches are rejected.
 GitHub Actions (`.github/workflows/docker.yml`) tests and builds every push
 for `linux/amd64` and `linux/arm64`, with SBOM and provenance attestations:
 
-| Image | Role |
-| --- | --- |
-| `themodcrafttmc/nexcore-master` | Go master: webhooks, Bun builds, package registry |
-| `themodcrafttmc/nexcore-replica` | Go replica: serves signed packages |
-| `themodcrafttmc/nexcore` | Legacy building runner |
+All images are published to `themodcrafttmc/nexcore`, told apart by tag prefix:
 
-`main` publishes `:edge` and `:sha-<commit>`; a `vX.Y.Z` tag publishes
-`:X.Y.Z`, `:X.Y` and `:latest`. Pull requests are built but not pushed.
+| Tags | Role |
+| --- | --- |
+| `master-X.Y.Z`, `master-X.Y`, `master-latest` | Go master: webhooks, Bun builds, package registry |
+| `replica-X.Y.Z`, `replica-X.Y`, `replica-latest` | Go replica: serves signed packages (no build tools) |
+| `runner-X.Y.Z`, `runner-latest` | Legacy building runner, kept during migration |
+
+The master and replica stay separate images on purpose: the replica contains no
+git, compiler, Bun or package manager, so a compromised replica has no
+toolchain to work with. The legacy runner also keeps publishing the
+unprefixed `X.Y.Z` / `X.Y` / `latest` tags that existing deployments pull.
+
+`main` publishes `master-edge`, `replica-edge`, `runner-edge` and
+`<role>-sha-<commit>`. Pull requests are built but not pushed.
 
 ### Set up
 
