@@ -1,8 +1,8 @@
 name: Docker images
 
-# Builds the master, replica and legacy runner images for amd64 and arm64 and
-# publishes them in one repository, told apart by tag prefix:
-#   push to main      → :master-edge, :replica-edge, :master-sha-<short>, ...
+# Builds the master, builder, replica and legacy runner images for amd64 and
+# arm64 and publishes them in one repository, told apart by tag prefix:
+#   push to main      → :master-edge, :builder-go-edge, :master-sha-<short>, ...
 #   tag v1.2.3        → :master-1.2.3, :master-1.2, :master-latest, ...
 #   pull request      → build and test only, nothing is pushed
 # The legacy runner also keeps the unprefixed tags (:1.2.3, :latest) that
@@ -62,6 +62,10 @@ jobs:
         include:
           - target: master
           - target: replica
+          - target: builder-node
+          - target: builder-java
+          - target: builder-go
+          - target: builder-rust
           - target: runner
             legacy-tags: true
     steps:

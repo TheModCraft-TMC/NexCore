@@ -31,6 +31,10 @@ func main() {
 		if err := serve(); err != nil {
 			log.Fatalf("[master] %v", err)
 		}
+	case "builder":
+		if err := builder(); err != nil {
+			log.Fatalf("[builder] %v", err)
+		}
 	case "replica":
 		if err := replica(); err != nil {
 			log.Fatalf("[replica] %v", err)
@@ -48,9 +52,19 @@ func main() {
 		}
 		fmt.Printf("RELEASE_PUBLIC_KEY=%s\n", PublicKeyB64(key))
 	default:
-		fmt.Fprintf(os.Stderr, "usage: nexcore master|replica|keygen|pubkey\n")
+		fmt.Fprintf(os.Stderr, "usage: nexcore master|builder|replica|keygen|pubkey\n")
 		os.Exit(2)
 	}
+}
+
+func builder() error {
+	cfg, err := LoadBuilderConfig()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return NewBuildAgent(cfg).Run(ctx)
 }
 
 func replica() error {
@@ -79,18 +93,17 @@ func serve() error {
 		return err
 	}
 
-	var builder *Builder
+	var orchestrator *Orchestrator
 	if len(cfg.Targets) > 0 {
-		if builder, err = NewBuilder(cfg, store, releases); err != nil {
-			return err
-		}
-		builder.Start(ctx)
+		// Release packages can be large: allow up to 2 GiB per builder upload.
+		orchestrator = NewOrchestrator(cfg, store, releases, NewDispatcher(cfg.BuilderToken, store, 2<<30))
+		orchestrator.Start(ctx)
 		keys := make([]string, 0, len(cfg.Targets))
 		for key := range cfg.Targets {
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)
-		log.Printf("[master] building %v with concurrency %d", keys, cfg.Concurrency)
+		log.Printf("[master] releasing %v for %v via external builders", keys, cfg.Platforms)
 		log.Printf("[master] replicas must pin RELEASE_PUBLIC_KEY=%s", PublicKeyB64(cfg.SigningKey))
 	} else {
 		log.Printf("[master] BUILD_TARGETS is empty: relaying deploy events only")
@@ -98,7 +111,7 @@ func serve() error {
 
 	server := &http.Server{
 		Addr:              ":" + strconv.Itoa(cfg.Port),
-		Handler:           NewServer(cfg, deploys, releases, store, builder).Handler(),
+		Handler:           NewServer(cfg, deploys, releases, store, orchestrator).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    32 << 10,

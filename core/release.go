@@ -21,26 +21,46 @@ import (
 	"time"
 )
 
-// ReleaseFormat must match RELEASE_FORMAT in cli/release.js.
-const ReleaseFormat = "nexcore-release/1"
+// ReleaseFormat versions the signed manifest. Version 2 carries one package
+// per platform.
+const ReleaseFormat = "nexcore-release/2"
 
-// Manifest is signed by the master and verified by replicas (cli/release.js).
-// The signature covers the exact JSON bytes, so field order does not matter
-// to verification, only to readability.
+// PlatformAny marks a package that runs on every platform: static sites, and
+// Java jars (which bring a pinned runtime per platform).
+const PlatformAny = "any"
+
+// Artifact is one package of a release, pinned by hash.
+type Artifact struct {
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+	// NodeModules is the Node module ABI the package was built for, when it
+	// runs on Node; replicas on another Node major reject it.
+	NodeModules string `json:"nodeModules,omitempty"`
+}
+
+// Manifest is signed by the master and verified by replicas. The signature
+// covers the exact JSON bytes.
 type Manifest struct {
-	Format      string `json:"format"`
-	Repository  string `json:"repository"`
-	Branch      string `json:"branch"`
-	Commit      string `json:"commit"`
-	Framework   string `json:"framework"`
-	Platform    string `json:"platform"`
-	NodeModules string `json:"nodeModules"`
-	Sequence    int64  `json:"sequence"`
-	CreatedAt   string `json:"createdAt"`
-	SHA256      string `json:"sha256"`
-	Size        int64  `json:"size"`
+	Format     string `json:"format"`
+	Repository string `json:"repository"`
+	Branch     string `json:"branch"`
+	Commit     string `json:"commit"`
+	Framework  string `json:"framework"`
+	Sequence   int64  `json:"sequence"`
+	CreatedAt  string `json:"createdAt"`
+	// Artifacts maps a platform (linux-x64, linux-arm64, or "any") to its package.
+	Artifacts map[string]Artifact `json:"artifacts"`
 	// Runtime pins the Java runtime per replica platform (Java frameworks).
 	Runtime *RuntimeSpec `json:"runtime,omitempty"`
+}
+
+// ArtifactFor returns the package a replica on platform should run.
+func (m Manifest) ArtifactFor(platform string) (Artifact, bool) {
+	if a, ok := m.Artifacts[platform]; ok {
+		return a, true
+	}
+	a, ok := m.Artifacts[PlatformAny]
+	return a, ok
 }
 
 // SignedRelease is what the master stores and serves.
@@ -119,8 +139,9 @@ func SignManifest(m Manifest, key ed25519.PrivateKey) (SignedRelease, error) {
 	if err != nil {
 		return SignedRelease{}, err
 	}
+	digest := sha256.Sum256(bytes)
 	return SignedRelease{
-		ID:        m.SHA256,
+		ID:        hex.EncodeToString(digest[:]),
 		Manifest:  base64.StdEncoding.EncodeToString(bytes),
 		Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, bytes)),
 		Parsed:    m,
@@ -140,24 +161,50 @@ func VerifyRelease(r SignedRelease, public ed25519.PublicKey) (Manifest, error) 
 	if err := json.Unmarshal(bytes, &m); err != nil || m.Format != ReleaseFormat {
 		return Manifest{}, fmt.Errorf("unsupported release manifest")
 	}
+	digest := sha256.Sum256(bytes)
+	if r.ID != hex.EncodeToString(digest[:]) {
+		return Manifest{}, fmt.Errorf("release id does not match its manifest")
+	}
+	if len(m.Artifacts) == 0 {
+		return Manifest{}, fmt.Errorf("release has no packages")
+	}
+	for platform, a := range m.Artifacts {
+		if !releaseIDPattern.MatchString(a.SHA256) || a.Size < 1 {
+			return Manifest{}, fmt.Errorf("release package for %s is invalid", platform)
+		}
+	}
 	return m, nil
 }
 
-func NewManifest(t Target, commit, framework, nodeModules, sha string, size int64) Manifest {
+func NewManifest(t Target, commit, framework string, artifacts map[string]Artifact) Manifest {
 	now := time.Now()
 	return Manifest{
-		Format:      ReleaseFormat,
-		Repository:  t.Repository,
-		Branch:      t.Branch,
-		Commit:      commit,
-		Framework:   framework,
-		Platform:    PlatformID(),
-		NodeModules: nodeModules,
-		Sequence:    now.UnixMilli(),
-		CreatedAt:   now.UTC().Format(time.RFC3339Nano),
-		SHA256:      sha,
-		Size:        size,
+		Format:     ReleaseFormat,
+		Repository: t.Repository,
+		Branch:     t.Branch,
+		Commit:     commit,
+		Framework:  framework,
+		Sequence:   now.UnixMilli(),
+		CreatedAt:  now.UTC().Format(time.RFC3339Nano),
+		Artifacts:  artifacts,
 	}
+}
+
+// ParsePlatform splits "linux-x64" into Go's GOOS and GOARCH.
+func ParsePlatform(platform string) (goos, goarch string, err error) {
+	goos, arch, ok := strings.Cut(platform, "-")
+	if !ok || goos == "" {
+		return "", "", fmt.Errorf("invalid platform %q", platform)
+	}
+	switch arch {
+	case "x64":
+		return goos, "amd64", nil
+	case "arm64":
+		return goos, "arm64", nil
+	case "ia32":
+		return goos, "386", nil
+	}
+	return "", "", fmt.Errorf("unsupported platform %q", platform)
 }
 
 // ─── Packing ──────────────────────────────────────────────────────────────────

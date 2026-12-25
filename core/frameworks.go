@@ -41,9 +41,39 @@ type Framework struct {
 	Runtime func(root string, port int) Runtime
 	// Preset names the presets/<dir>/nginx.conf to use (default: ID).
 	Preset string
-	// Java frameworks build with a downloaded JDK and run on a JRE pinned
-	// in the signed manifest; their packages are platform independent.
-	Java bool
+	// Kind selects the builder image: node (default), java, go or rust.
+	Kind string
+}
+
+// BuildKind is the kind of builder that builds this framework.
+func (f *Framework) BuildKind() string {
+	if f.Kind == "" {
+		return "node"
+	}
+	return f.Kind
+}
+
+// JobPlan says how a build is split into builder jobs for the replica
+// platforms: one platform-independent job ("any"), or one job per platform
+// that must run on a builder of that platform (native) or may run anywhere
+// (cross-compiled).
+func (f *Framework) JobPlan() (portable, native bool) {
+	switch f.BuildKind() {
+	case "java":
+		return true, false // the jar runs on a pinned JRE per platform
+	case "go":
+		return false, false // CGO_ENABLED=0 cross-compiles for every platform
+	case "rust":
+		return false, true
+	}
+	// Static sites are platform independent; Node servers may load native
+	// addons, so they are built on each platform.
+	return f.Runtime("", 0).Command == nil, true
+}
+
+// binaryRuntime runs the compiled ./app; it must listen on $PORT.
+func binaryRuntime(_ string, port int) Runtime {
+	return Runtime{Command: []string{"./app"}, Env: []string{fmt.Sprintf("PORT=%d", port)}}
 }
 
 func (f *Framework) NginxPreset() string {
@@ -164,7 +194,7 @@ var withConfigs = []string{"package.json"}
 // projects may also carry frontend tooling (e.g. a root vite.config.ts).
 var Frameworks = []Framework{
 	{
-		ID: "spring-maven", Preset: "spring", Java: true,
+		ID: "spring-maven", Preset: "proxy", Kind: "java",
 		Detect: func(root string) bool {
 			return fileContains(filepath.Join(root, "pom.xml"), "spring-boot")
 		},
@@ -172,7 +202,7 @@ var Frameworks = []Framework{
 		Runtime: springRuntime("target"),
 	},
 	{
-		ID: "spring-gradle", Preset: "spring", Java: true,
+		ID: "spring-gradle", Preset: "proxy", Kind: "java",
 		Detect: func(root string) bool {
 			return fileContains(filepath.Join(root, "build.gradle.kts"), "org.springframework.boot") ||
 				fileContains(filepath.Join(root, "build.gradle"), "org.springframework.boot")
@@ -180,6 +210,9 @@ var Frameworks = []Framework{
 		Plan:    springPlan("build/libs"),
 		Runtime: springRuntime("build/libs"),
 	},
+	// Go and Rust services before frontends: they may carry a UI toolchain.
+	{ID: "go", Preset: "proxy", Kind: "go", Configs: []string{"go.mod"}, Runtime: binaryRuntime},
+	{ID: "rust", Preset: "proxy", Kind: "rust", Configs: []string{"Cargo.toml"}, Runtime: binaryRuntime},
 	{
 		ID:      "nextjs",
 		Configs: []string{"next.config.js", "next.config.mjs", "next.config.ts"},

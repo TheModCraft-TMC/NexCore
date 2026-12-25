@@ -1,34 +1,55 @@
-# Build once on the master, serve signed packages on replicas.
+# Master + builders + one replica on one host. In production the builders and
+# replicas usually run elsewhere; they only need to reach MASTER_URL.
 #
-#   docker run --rm nexcore-master keygen     # prints RELEASE_SIGNING_KEY / RELEASE_PUBLIC_KEY
+#   docker run --rm themodcrafttmc/nexcore:master-latest keygen
 #
-# In production the replicas run on other hosts and only need the `site`
-# service below with MASTER_URL pointing at the master.
+# Secrets: MASTER_TOKEN (replicas), BUILDER_TOKEN (builders), WEBHOOK_SECRET,
+# GITHUB_TOKEN and RELEASE_SIGNING_KEY (master only). Use distinct values.
 services:
   master:
-    build:
-      context: .
-      target: master
+    build: { context: ., target: master }
     environment:
       MASTER_TOKEN: ${MASTER_TOKEN:?set MASTER_TOKEN}
+      BUILDER_TOKEN: ${BUILDER_TOKEN:?set BUILDER_TOKEN}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET}
-      # Only the master holds these two.
       GITHUB_TOKEN: ${GITHUB_TOKEN:?set GITHUB_TOKEN}
       RELEASE_SIGNING_KEY: ${RELEASE_SIGNING_KEY:?set RELEASE_SIGNING_KEY}
-      BUILD_TARGETS: ${BUILD_TARGETS:?set BUILD_TARGETS, e.g. owner/site@main}
-      BUILD_CONCURRENCY: ${BUILD_CONCURRENCY:-2}
+      BUILD_TARGETS: ${BUILD_TARGETS:?set BUILD_TARGETS, e.g. owner/site@main,owner/api@main}
+      # Platforms your replicas run on. Native builds (Node SSR, Rust) need a
+      # builder of each platform; Go cross-compiles, Java and static sites are portable.
+      REPLICA_PLATFORMS: ${REPLICA_PLATFORMS:-linux-x64,linux-arm64}
     volumes:
       - nexcore-data:/var/lib/nexcore
     ports:
       - "8080:8080"
     restart: unless-stopped
 
+  # Builders hold only BUILDER_TOKEN. Run the kinds you need; scale with replicas.
+  builder-node:
+    build: { context: ., target: builder-node }
+    environment: &builder
+      MASTER_URL: http://master:8080
+      BUILDER_TOKEN: ${BUILDER_TOKEN:?set BUILDER_TOKEN}
+    volumes: [builder-node-cache:/var/lib/nexcore-builder]
+    restart: unless-stopped
+  builder-java:
+    build: { context: ., target: builder-java }
+    environment: *builder
+    volumes: [builder-java-cache:/var/lib/nexcore-builder]
+    restart: unless-stopped
+  builder-go:
+    build: { context: ., target: builder-go }
+    environment: *builder
+    volumes: [builder-go-cache:/var/lib/nexcore-builder]
+    restart: unless-stopped
+  builder-rust:
+    build: { context: ., target: builder-rust }
+    environment: *builder
+    volumes: [builder-rust-cache:/var/lib/nexcore-builder]
+    restart: unless-stopped
+
   site:
-    build:
-      context: .
-      target: replica
-    depends_on:
-      - master
+    build: { context: ., target: replica }
     environment:
       MASTER_URL: http://master:8080
       MASTER_TOKEN: ${MASTER_TOKEN:?set MASTER_TOKEN}
@@ -44,3 +65,7 @@ services:
 volumes:
   nexcore-data:
   nexcore-site:
+  builder-node-cache:
+  builder-java-cache:
+  builder-go-cache:
+  builder-rust-cache:

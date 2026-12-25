@@ -49,7 +49,7 @@ func TestSpringDetectionAndJar(t *testing.T) {
 		"vite.config.ts": "export default {}",
 		"package.json":   "{}",
 	})
-	if fw := DetectFramework(root); fw == nil || fw.ID != "spring-maven" || fw.NginxPreset() != "spring" {
+	if fw := DetectFramework(root); fw == nil || fw.ID != "spring-maven" || fw.NginxPreset() != "proxy" {
 		t.Fatalf("detected %+v", fw)
 	}
 	gradle := t.TempDir()
@@ -173,20 +173,20 @@ func TestCheckJVMRelease(t *testing.T) {
 	cfg := &ReplicaConfig{PublicKey: pub, Target: Target{"owner/api", "main"}}
 	pkg := JavaPackage{Vendor: "zulu", Name: "jre", URL: "https://cdn.example/jre.tar.gz", SHA256: strings.Repeat("c", 64), Size: 10}
 	sign := func(runtime *RuntimeSpec) SignedRelease {
-		m := NewManifest(cfg.Target, "abc", "spring-maven", "", strings.Repeat("a", 64), 10)
-		m.Platform, m.Runtime = PlatformJVM, runtime
+		m := NewManifest(cfg.Target, "abc", "spring-maven", oneArtifact(PlatformAny, strings.Repeat("a", 64), 10))
+		m.Runtime = runtime
 		r, _ := SignManifest(m, key)
 		return r
 	}
 	both := &RuntimeSpec{Kind: "java", Version: 21, Packages: map[string]JavaPackage{"linux-x64": pkg, "linux-arm64": pkg, PlatformID(): pkg}}
-	if _, err := CheckRelease(sign(both), cfg, nil, "137"); err != nil {
+	if _, _, err := CheckRelease(sign(both), cfg, nil, "137"); err != nil {
 		t.Fatalf("jvm release rejected on %s: %v", PlatformID(), err)
 	}
-	if _, err := CheckRelease(sign(nil), cfg, nil, ""); err == nil {
+	if _, _, err := CheckRelease(sign(nil), cfg, nil, ""); err == nil {
 		t.Fatal("jvm release without runtime accepted")
 	}
 	other := &RuntimeSpec{Kind: "java", Version: 21, Packages: map[string]JavaPackage{"linux-s390x": pkg}}
-	if _, err := CheckRelease(sign(other), cfg, nil, ""); err == nil || !strings.Contains(err.Error(), "no Java runtime for") {
+	if _, _, err := CheckRelease(sign(other), cfg, nil, ""); err == nil || !strings.Contains(err.Error(), "no Java runtime for") {
 		t.Fatalf("missing platform runtime: %v", err)
 	}
 }
@@ -220,11 +220,10 @@ func TestReplicaRunsJavaRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := NewManifest(target, "feedface", "spring-maven", "", digest, size)
-	m.Platform = PlatformJVM
+	m := NewManifest(target, "feedface", "spring-maven", oneArtifact(PlatformAny, digest, size))
 	m.Runtime = &RuntimeSpec{Kind: "java", Version: 21, Packages: map[string]JavaPackage{PlatformID(): pkg}}
 	release, _ := SignManifest(m, key)
-	if err := store.Add(release, incoming); err != nil {
+	if err := store.Add(release, map[string]string{digest: incoming}); err != nil {
 		t.Fatal(err)
 	}
 
