@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,9 +27,11 @@ type Config struct {
 	MaxBodyBytes  int64
 	HistorySize   int
 
-	// Builder. Disabled when Targets is empty; the master then only relays
-	// deploy events to legacy runners.
+	// Releases. Disabled when Targets is empty; the master then only relays
+	// deploy events to legacy runners. Builds run on external builders.
 	GitHubToken  string
+	BuilderToken string   // builders claim jobs with it
+	Platforms    []string // replica platforms to build for
 	SigningKey   ed25519.PrivateKey
 	Targets      map[string]Target
 	Concurrency  int
@@ -39,8 +42,24 @@ type Config struct {
 
 	// Java builds.
 	JavaDefault       int               // when the project does not declare a version
-	JavaDistributions map[string]string // platform -> vendor; also the platforms packaged for
-	MavenVersion      string            // for projects without a Maven wrapper
+	JavaDistributions map[string]string // platform -> JRE vendor
+}
+
+// ParsePlatforms parses "linux-x64,linux-arm64".
+func ParsePlatforms(raw string) ([]string, error) {
+	var out []string
+	for _, p := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' }) {
+		if _, _, err := ParsePlatform(p); err != nil || p == PlatformAny {
+			return nil, fmt.Errorf("REPLICA_PLATFORMS: %q is not a platform like linux-x64 or linux-arm64", p)
+		}
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("REPLICA_PLATFORMS is empty")
+	}
+	return out, nil
 }
 
 // ParseJavaDistributions parses "linux-x64=temurin,linux-arm64=zulu".
@@ -59,7 +78,7 @@ func ParseJavaDistributions(raw string) (map[string]string, error) {
 	return out, nil
 }
 
-var secretEnv = []string{"MASTER_TOKEN", "WEBHOOK_SECRET", "GITHUB_TOKEN", "RELEASE_SIGNING_KEY"}
+var secretEnv = []string{"MASTER_TOKEN", "WEBHOOK_SECRET", "GITHUB_TOKEN", "RELEASE_SIGNING_KEY", "BUILDER_TOKEN"}
 
 // takeSecrets reads the secrets and removes them from the environment so no
 // child process (git aside, which gets its header explicitly) inherits them.
@@ -107,6 +126,7 @@ func LoadConfig() (*Config, error) {
 		MasterToken:   secrets["MASTER_TOKEN"],
 		WebhookSecret: secrets["WEBHOOK_SECRET"],
 		GitHubToken:   secrets["GITHUB_TOKEN"],
+		BuilderToken:  secrets["BUILDER_TOKEN"],
 		DataDir:       os.Getenv("DATA_DIR"),
 	}
 	if cfg.DataDir == "" {
@@ -134,7 +154,7 @@ func LoadConfig() (*Config, error) {
 	if cfg.HistorySize, err = envInt("EVENT_HISTORY_SIZE", 1000); err != nil {
 		return nil, err
 	}
-	if cfg.Concurrency, err = envInt("BUILD_CONCURRENCY", 2); err != nil {
+	if cfg.Concurrency, err = envInt("BUILD_CONCURRENCY", 4); err != nil {
 		return nil, err
 	}
 	if cfg.Retention, err = envInt("RELEASE_RETENTION", 5); err != nil {
@@ -151,7 +171,9 @@ func LoadConfig() (*Config, error) {
 	if cfg.JavaDistributions, err = ParseJavaDistributions(envOr("JAVA_DISTRIBUTIONS", "linux-x64=temurin,linux-arm64=zulu")); err != nil {
 		return nil, err
 	}
-	cfg.MavenVersion = envOr("MAVEN_VERSION", "3.9.16")
+	if cfg.Platforms, err = ParsePlatforms(envOr("REPLICA_PLATFORMS", "linux-x64,linux-arm64")); err != nil {
+		return nil, err
+	}
 
 	if cfg.Targets, err = ParseTargets(os.Getenv("BUILD_TARGETS")); err != nil {
 		return nil, err
@@ -159,6 +181,14 @@ func LoadConfig() (*Config, error) {
 	if len(cfg.Targets) > 0 {
 		if cfg.GitHubToken == "" {
 			return nil, fmt.Errorf("GITHUB_TOKEN is required when BUILD_TARGETS is set")
+		}
+		if cfg.BuilderToken == "" {
+			return nil, fmt.Errorf("BUILDER_TOKEN is required when BUILD_TARGETS is set (builders use it to claim jobs)")
+		}
+		for _, other := range []string{cfg.MasterToken, cfg.WebhookSecret, cfg.GitHubToken} {
+			if cfg.BuilderToken == other {
+				return nil, fmt.Errorf("BUILDER_TOKEN must differ from the other secrets")
+			}
 		}
 		if secrets["RELEASE_SIGNING_KEY"] == "" {
 			return nil, fmt.Errorf("RELEASE_SIGNING_KEY is required when BUILD_TARGETS is set (run: nexcore keygen)")

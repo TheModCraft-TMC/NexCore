@@ -57,6 +57,8 @@ func Extract(archive, dir string) error {
 		}
 
 		switch header.Typeflag {
+		case tar.TypeXGlobalHeader:
+			continue // GitHub tarballs start with one (it holds the commit id)
 		case tar.TypeDir:
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err

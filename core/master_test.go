@@ -65,7 +65,7 @@ func TestSignVerifyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release, err := SignManifest(NewManifest(Target{"o/r", "main"}, "abc", "vue", "137", strings.Repeat("a", 64), 10), key)
+	release, err := SignManifest(NewManifest(Target{"o/r", "main"}, "abc", "vue", oneArtifact(PlatformAny, strings.Repeat("a", 64), 10)), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func signedFixture(t *testing.T, dir string) (SignedRelease, string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release, err := SignManifest(NewManifest(Target{"owner/site", "main"}, "0123456789abcdef", "vue", "137", sha, size), key)
+	release, err := SignManifest(NewManifest(Target{"owner/site", "main"}, "0123456789abcdef", "vue", oneArtifact(PlatformAny, sha, size)), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestStoreRetentionAndReload(t *testing.T) {
 	var ids []string
 	for i := 0; i < 3; i++ {
 		release, incoming, _ := signedFixture(t, dir)
-		if err := store.Add(release, incoming); err != nil {
+		if err := store.Add(release, map[string]string{release.Parsed.Artifacts[PlatformAny].SHA256: incoming}); err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, release.ID)
@@ -248,7 +248,7 @@ func TestHTTPFlow(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	release, incoming, _ := signedFixture(t, dir)
-	store.Add(release, incoming)
+	store.Add(release, map[string]string{release.Parsed.Artifacts[PlatformAny].SHA256: incoming})
 	releases.Publish(Target{"owner/site", "main"}, map[string]any{"release": release.ID})
 	reader := bufio.NewReader(stream.Body)
 	for {
@@ -270,10 +270,10 @@ func TestHTTPFlow(t *testing.T) {
 	if latest.ID != release.ID || latest.Signature == "" {
 		t.Fatalf("latest = %+v", latest)
 	}
-	res = get("/releases/"+release.ID+"/artifact", "runner-token")
+	res = get("/releases/"+release.ID+"/artifacts/any", "runner-token")
 	body, _ := io.ReadAll(res.Body)
 	sum := sha256.Sum256(body)
-	if hex.EncodeToString(sum[:]) != release.ID {
+	if hex.EncodeToString(sum[:]) != release.Parsed.Artifacts[PlatformAny].SHA256 {
 		t.Fatal("artifact bytes do not match")
 	}
 
@@ -305,4 +305,8 @@ func TestHTTPFlow(t *testing.T) {
 	if out := post(sig, "d2"); out["duplicate"] != true {
 		t.Fatalf("duplicate webhook: %v", out)
 	}
+}
+
+func oneArtifact(platform, sha string, size int64) map[string]Artifact {
+	return map[string]Artifact{platform: {SHA256: sha, Size: size}}
 }

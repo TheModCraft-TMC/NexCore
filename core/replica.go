@@ -81,7 +81,7 @@ func LoadReplicaConfig() (*ReplicaConfig, error) {
 		os.Unsetenv(name)
 	}
 	if len(forbidden) > 0 {
-		return nil, fmt.Errorf("replicas must not hold %s; keep them on the master only", strings.Join(forbidden, ", "))
+		return nil, fmt.Errorf("replicas must not hold %s; replicas only need MASTER_TOKEN and RELEASE_PUBLIC_KEY", strings.Join(forbidden, ", "))
 	}
 
 	cfg := &ReplicaConfig{
@@ -138,46 +138,44 @@ type replicaState struct {
 }
 
 // CheckRelease verifies everything about a release except the package bytes.
-func CheckRelease(r SignedRelease, cfg *ReplicaConfig, current *replicaState, nodeModules string) (Manifest, error) {
+// CheckRelease verifies everything about a release except the package bytes
+// and returns the package this replica should run.
+func CheckRelease(r SignedRelease, cfg *ReplicaConfig, current *replicaState, nodeModules string) (Manifest, Artifact, error) {
 	m, err := VerifyRelease(r, cfg.PublicKey)
 	if err != nil {
-		return m, err
+		return m, Artifact{}, err
 	}
 	switch {
 	case m.Repository != cfg.Target.Repository || m.Branch != cfg.Target.Branch:
-		return m, fmt.Errorf("release is for %s@%s, not %s", m.Repository, m.Branch, cfg.Target.Key())
-	case r.ID != m.SHA256 || !releaseIDPattern.MatchString(m.SHA256):
-		return m, fmt.Errorf("release id does not match its manifest")
-	case m.Size < 1:
-		return m, fmt.Errorf("release has an invalid size")
+		return m, Artifact{}, fmt.Errorf("release is for %s@%s, not %s", m.Repository, m.Branch, cfg.Target.Key())
 	case FrameworkByID(m.Framework) == nil:
-		return m, fmt.Errorf("release uses unknown framework %q", m.Framework)
+		return m, Artifact{}, fmt.Errorf("release uses unknown framework %q", m.Framework)
 	// A replayed older release (compromised master or proxy) is refused; a
 	// git revert produces a new, newer release.
 	case current != nil && m.Sequence < current.Sequence:
-		return m, fmt.Errorf("release %s is older than the running release", short(m.Commit))
+		return m, Artifact{}, fmt.Errorf("release %s is older than the running release", short(m.Commit))
 	}
-	if m.Platform == PlatformJVM {
-		// Platform independent: needs a pinned Java runtime for this platform.
-		if m.Runtime == nil || m.Runtime.Kind != "java" {
-			return m, fmt.Errorf("release has no Java runtime")
-		}
+	artifact, ok := m.ArtifactFor(PlatformID())
+	if !ok {
+		return m, Artifact{}, fmt.Errorf("release has no package for %s", PlatformID())
+	}
+	if FrameworkByID(m.Framework).BuildKind() == "java" && m.Runtime == nil {
+		return m, Artifact{}, fmt.Errorf("release has no Java runtime")
+	}
+	if m.Runtime != nil {
+		// Java: needs a pinned runtime for this platform.
 		pkg, ok := m.Runtime.Packages[PlatformID()]
-		if !ok {
-			return m, fmt.Errorf("release pins no Java runtime for %s", PlatformID())
+		if m.Runtime.Kind != "java" || !ok {
+			return m, Artifact{}, fmt.Errorf("release pins no Java runtime for %s", PlatformID())
 		}
 		if err := pkg.Validate(); err != nil {
-			return m, fmt.Errorf("release Java runtime: %w", err)
+			return m, Artifact{}, fmt.Errorf("release Java runtime: %w", err)
 		}
-		return m, nil
 	}
-	if m.Platform != PlatformID() {
-		return m, fmt.Errorf("release was built for %s, this replica is %s", m.Platform, PlatformID())
+	if artifact.NodeModules != "" && nodeModules != "" && artifact.NodeModules != nodeModules {
+		return m, Artifact{}, fmt.Errorf("release was built for Node module ABI %s, this replica has %s", artifact.NodeModules, nodeModules)
 	}
-	if nodeModules != "" && m.NodeModules != nodeModules {
-		return m, fmt.Errorf("release was built for Node module ABI %s, this replica has %s", m.NodeModules, nodeModules)
-	}
-	return m, nil
+	return m, artifact, nil
 }
 
 func short(commit string) string {
@@ -188,7 +186,7 @@ func short(commit string) string {
 }
 
 // DownloadVerified streams body to file and fails unless it matches m.
-func DownloadVerified(body io.Reader, file string, m Manifest) error {
+func DownloadVerified(body io.Reader, file string, m Artifact) error {
 	out, err := os.OpenFile(file, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -277,7 +275,7 @@ func (r *Replica) Apply(ctx context.Context) error {
 		return nil // already serving it
 	}
 	current := r.readState()
-	m, err := CheckRelease(release, r.cfg, current, r.nodeModules)
+	m, artifact, err := CheckRelease(release, r.cfg, current, r.nodeModules)
 	if err != nil {
 		return err
 	}
@@ -295,7 +293,7 @@ func (r *Replica) Apply(ctx context.Context) error {
 		// The replica restarted: serve the verified release already on disk.
 		return r.runtime.Activate(release.ID, m, javaHome)
 	}
-	log.Printf("[replica] signature valid: %s %s (%s, %.1f MB)", r.cfg.Target.Key(), short(m.Commit), m.Framework, float64(m.Size)/1e6)
+	log.Printf("[replica] signature valid: %s %s (%s, %.1f MB)", r.cfg.Target.Key(), short(m.Commit), m.Framework, float64(artifact.Size)/1e6)
 
 	// Download and unpack into a staging directory; only a fully verified
 	// package is moved to its release directory.
@@ -306,7 +304,11 @@ func (r *Replica) Apply(ctx context.Context) error {
 	}
 	defer os.RemoveAll(staging)
 	archive := filepath.Join(staging, "package.tar.gz")
-	download, err := r.request(ctx, "releases/"+release.ID+"/artifact", false)
+	platform := PlatformID()
+	if _, native := m.Artifacts[platform]; !native {
+		platform = PlatformAny
+	}
+	download, err := r.request(ctx, "releases/"+release.ID+"/artifacts/"+platform, false)
 	if err != nil {
 		return err
 	}
@@ -314,7 +316,7 @@ func (r *Replica) Apply(ctx context.Context) error {
 	if download.StatusCode != http.StatusOK {
 		return fmt.Errorf("master returned HTTP %d for the package", download.StatusCode)
 	}
-	if err := DownloadVerified(download.Body, archive, m); err != nil {
+	if err := DownloadVerified(download.Body, archive, artifact); err != nil {
 		return err
 	}
 	err = Extract(archive, filepath.Join(staging, "app"))

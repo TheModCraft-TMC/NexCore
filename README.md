@@ -20,56 +20,73 @@ The master routes each push by `repository.full_name` and branch. All connected 
 
 ## Build once, serve everywhere (0.10)
 
-The recommended setup builds each push exactly once, on the master, and ships a
-signed runtime package to every replica. No Docker image is built per site and
-replicas never clone, install, or build anything.
+Each push is built exactly once and shipped as a signed runtime package to every
+replica. No Docker image is built per site, and replicas never clone, install,
+or build anything.
 
 ```text
-GitHub ── signed webhook ──▶ master (Go)
-                              ├─ build queue (BUILD_CONCURRENCY parallel builds)
-                              ├─ git clone ─▶ bun install ─▶ bun run build ─▶ prune dev deps
-                              ├─ pack runtime output, sign with Ed25519
-                              └─ package registry (last RELEASE_RETENTION per target)
-                                        │  release event (SSE) + download
-                     ┌──────────────────┼──────────────────┐
-                     ▼                  ▼                  ▼
-                 replica A          replica B          replica C   (Go)
-        verify signature + hash, unpack, start on the alternate port,
-        reload OpenResty, stop the old release: zero-downtime swaps
+GitHub ─signed webhook─▶ master (Go, no toolchains)          builders (no secrets)
+                          ├ fetch source via GitHub API ──job──▶ builder-node  (Bun)
+                          ├ split into jobs per platform ◀─pkg── builder-java  (JDK per job)
+                          ├ sign the packages (Ed25519)          builder-go    (cross-compiles)
+                          └ package registry                     builder-rust  (native)
+                                  │ release event (SSE) + download
+                ┌─────────────────┼─────────────────┐
+                ▼                 ▼                 ▼
+            replica A         replica B         replica C        (amd64 or arm64)
+   verify signature + hash, pick the package for this CPU, start it on the
+   alternate port, reload OpenResty, stop the old release: zero-downtime swaps
 ```
 
-Both roles are the same static Go binary (`core/`, standard library only):
-`nexcore master` and `nexcore replica`. Node remains on replicas only to run
-SSR application servers; static sites are served without it.
+All roles are the same static Go binary (`core/`, standard library only):
+`nexcore master`, `nexcore builder` and `nexcore replica`.
 
 ### How it works
 
-**The master decides what is built.** Only repositories listed in
-`BUILD_TARGETS` are cloned and built. A replica's `GITHUB_REPOSITORY` and
-`GITHUB_BRANCH` are only a label that says which packages it wants. The
-replica never contacts GitHub, needs no repository URL or token, and cannot
-add repositories to the build list.
+**The master decides what is built and signs it, but never builds.** Only
+repositories in `BUILD_TARGETS` are released. The master downloads the source
+of the pushed commit as a tarball through the GitHub API, detects the
+framework without running anything from it, and splits the build into jobs:
 
-| | Master | Replica |
+| Project | Jobs | Package |
 | --- | --- | --- |
-| Which repositories exist | `BUILD_TARGETS=owner/site@main,…` | — |
-| GitHub access | `GITHUB_TOKEN`, clones over HTTPS | none |
-| `owner/site@main` | builds it and signs packages for it | subscribes to it and accepts only packages signed for it |
+| Static site (Vue, Astro, SvelteKit, Gatsby) | one, any Node builder | one `any` package |
+| Node server (Next.js, Nuxt, Remix, Angular, SolidStart) | one per platform, on a builder **of that platform** | per platform (native addons) |
+| Spring Boot (Maven / Gradle) | one, any Java builder | one jar + a pinned JRE per platform |
+| Go | one per platform, any Go builder | per platform (cross-compiled, `CGO_ENABLED=0`) |
+| Rust | one per platform, on a builder **of that platform** | per platform |
 
-```text
-GitHub push (owner/site@main) → master: listed in BUILD_TARGETS?
-  yes → clone → build → sign "owner/site@main" → store
-        → release event to replicas subscribed to owner/site@main
-        → each replica fetches the newest package, verifies it, swaps it in
-  no  → relayed to legacy runners only; nothing is built
-```
+The platforms are the ones in the master's `REPLICA_PLATFORMS` (default
+`linux-x64,linux-arm64`). A release is published once every job has
+succeeded, with all packages in one signed manifest.
+
+**Builders hold no secrets.** A builder connects out to the master with
+`BUILDER_TOKEN` and long-polls `POST /builders/claim` for jobs matching its
+kinds and platform. Each job comes with a one-time job token that only allows
+downloading that job's source and uploading (or failing) its result; it stops
+working when the job ends or times out. Builders never see `GITHUB_TOKEN` or
+the signing key, so a malicious dependency script running in a build cannot
+steal them or reach other repositories. It can at most affect the result of
+the build it runs in. Run more builder containers to build more in parallel;
+a job whose builder goes silent is reissued with a fresh token.
+
+**Replicas only label what they want.** A replica's `GITHUB_REPOSITORY` and
+`GITHUB_BRANCH` say which packages it wants. It never contacts GitHub, needs
+no repository URL or token, and cannot add repositories to the build list.
+
+| | Master | Builder | Replica |
+| --- | --- | --- | --- |
+| Secrets | `GITHUB_TOKEN`, signing key, all tokens | `BUILDER_TOKEN` | `MASTER_TOKEN`, public key |
+| Runs repository code | never | yes, one job at a time per container | only the signed package |
+| Toolchains | none (distroless image) | its kind only | Node (for SSR) or a pinned JRE |
 
 **Notification is pushed, the package is pulled.** Each replica keeps one
 outbound connection open to `GET /releases/events` (server-sent events). When a
-build finishes, the master sends a short `release` event to the replicas of
-that repository and branch. The event is only a hint: the replica then asks
-`GET /releases/latest`, verifies the signed manifest, and downloads
-`GET /releases/<id>/artifact` over plain HTTP. This split means:
+release is published, the master sends a short `release` event to the replicas
+of that repository and branch. The event is only a hint: the replica then asks
+`GET /releases/latest`, verifies the signed manifest, and downloads the package
+for its platform from `GET /releases/<id>/artifacts/<platform>` over plain HTTP.
+This split means:
 
 - replicas accept no inbound connections, so they work behind NAT and the
   master needs no list of replica addresses;
@@ -82,32 +99,33 @@ that repository and branch. The event is only a hint: the replica then asks
 
 **Why replicas cannot request builds.** Every replica holds `MASTER_TOKEN`. If
 subscribing could add a repository to the build list, a compromised replica
-could make the master clone and build any repository the GitHub token can
-read, and building runs that repository's scripts on the most sensitive
-machine. The explicit `BUILD_TARGETS` list closes that path.
+could make builders build any repository the GitHub token can read. The
+explicit `BUILD_TARGETS` list closes that path.
 
-**What a single builder gets you:**
+**What building once gets you:**
 
 - **One build per push, however many servers.** Ten replicas cost one build
-  and ten downloads of a finished, often few-MB package.
-- **Identical code everywhere.** Every replica runs the same bytes, checked by
-  hash; independent builds on each server could resolve dependencies
-  differently.
-- **Secrets and tools in one place.** The token, git, compilers and
-  `node_modules` exist only on the master.
-- **Shared cache and parallel builds.** Bun's package cache is shared across
-  sites, different sites build concurrently (`BUILD_CONCURRENCY`), and quick
-  successive pushes to one site collapse into one build.
+  per platform and ten downloads of a finished, often few-MB package.
+- **Identical code everywhere.** Every replica of a platform runs the same
+  bytes, checked by hash.
+- **Secrets, tools and build code kept apart.** The token and signing key live
+  on a master that runs no build code; toolchains and `node_modules` live only
+  on builders, which hold no secrets.
+- **Parallel builds, collapsed pushes.** Different sites and platforms build
+  concurrently on as many builders as you run, and quick successive pushes to
+  one site collapse into one release.
 - **Fast scaling and recovery.** A new or restarted replica serves within
   seconds from a ready package instead of building first.
 
 Security properties:
 
-- `GITHUB_TOKEN` and `RELEASE_SIGNING_KEY` exist only on the master. Replicas
-  refuse to start if either is set.
-- NexCore secrets are removed from the environment at startup, so dependency
-  install scripts, application builds, and SSR servers never see them. The git
-  auth header goes through git's environment config, not its command line.
+- `GITHUB_TOKEN` and `RELEASE_SIGNING_KEY` exist only on the master, which runs
+  no build code. Builders and replicas refuse to start if either is set.
+- The master image is distroless: one static binary, CA certificates, a
+  non-root user, and no shell, package manager, git or toolchain.
+- NexCore secrets are removed from the environment at startup, so build
+  scripts and SSR servers never see them. Each build job runs in a fresh
+  directory with its own `HOME` and only the variables it needs.
 - Bun does not run dependency lifecycle scripts unless the project lists them in
   `trustedDependencies`.
 - Replicas pin `RELEASE_PUBLIC_KEY`. A package is rejected unless its manifest
@@ -115,45 +133,80 @@ Security properties:
   repository/branch, platform and Node module ABI, and it is not older than the
   running release. A compromised network path or proxy cannot inject code.
 - Packages contain the build output and the runtime code it needs, never the
-  source tree, `.git`, build caches, or dev dependencies. Next.js `standalone`,
-  Nuxt/SolidStart `.output`, and static sites ship without `node_modules`;
-  Next.js without `standalone`, Remix, and Angular SSR ship production
-  dependencies only.
+  source tree, `.git`, build caches, or dev dependencies.
 - The replica image contains no git, npm, package manager, compiler, or Node
-  CLI. SSR commands run the package's own binaries; nothing is downloaded at
-  runtime. Packages are unpacked by Go code that rejects absolute paths, `..`,
-  device files, and symlinks leaving the release directory.
+  CLI. Nothing is downloaded at runtime except a Java runtime pinned by hash in
+  the signed manifest. Packages are unpacked by Go code that rejects absolute
+  paths, `..`, device files, and symlinks leaving the release directory.
 - Each release gets its own directory and web root; a rejected or failing
   release never replaces the one being served.
 
-Because the master builds and holds the signing key, it is the component to
-protect most: keep its webhook port behind HTTPS and an allowlist of GitHub's
-webhook IP ranges where possible, and rotate `RELEASE_SIGNING_KEY` (redeploying
-replicas with the new public key) if the master is ever compromised.
+What remains trusted: a compromised builder (or a malicious dependency inside
+a build) can still produce a manipulated package for the job it runs, and the
+master signs what builders return. Builders keep download caches
+(`BUILDER_CACHE`) between jobs for speed; run separate builders for
+repositories that should not share a cache, or set `BUILDER_CACHE=false`.
+Keep the master's webhook port behind HTTPS, and rotate `RELEASE_SIGNING_KEY`
+(redeploying replicas with the new public key) if the master is ever
+compromised.
 
-Replicas must run on the same CPU architecture and Node major version as the
-master, because native modules are built there. Mismatches are rejected.
+### Git submodules
+
+Submodules are filled in by the master, so builders still never contact GitHub.
+For every entry in `.gitmodules`, the master asks the GitHub API which commit the
+superproject pins at that path, downloads that repository at exactly that
+commit with its `GITHUB_TOKEN`, and recurses into nested submodules (up to 5
+levels). Builders receive the combined tree.
+
+- Submodule URLs may be absolute (`https://github.com/…`, `git@github.com:…`)
+  or relative to the superproject (`../lib.git`). Only GitHub-hosted
+  submodules are supported.
+- `GITHUB_TOKEN` needs read access to every submodule repository (for a
+  fine-grained token: add those repositories with **Contents: read**).
+- Paths leaving the repository, missing pins, and non-GitHub URLs fail the
+  release with a message naming the submodule.
+
+### Running builders
+
+The master never starts builders. A builder is a long-running container that
+you run like any other service (`docker run`, compose, systemd, a Kubernetes
+Deployment). It connects out to `MASTER_URL`, long-polls for jobs, and builds
+one job at a time; when idle it only holds that open request.
+
+- **Scale** by running more builder containers of a kind, on any host that
+  can reach the master. Jobs go to whichever matching builder asks first.
+- **Platforms:** Node servers and Rust need a builder on each architecture in
+  `REPLICA_PLATFORMS`; Go, Java and static sites can be built by any builder
+  of their kind.
+- **Availability:** a builder can be restarted or removed at any time. A job
+  whose builder disappears is reissued to another builder after its timeout.
+  `/health` lists connected builders and jobs waiting for one.
+
+The master deliberately cannot launch containers: that would need the Docker
+socket or cluster credentials on the internet-facing component that also holds
+the signing key.
 
 Upgrading from 0.9 runners or the Node master? Follow the
 [migration guide](docs/migration-0.10.md); sites can be moved one at a time.
 
 ### Spring Boot backends
 
-The same master and replicas deploy Spring Boot applications (Maven or Gradle).
-Add the repository to `BUILD_TARGETS` like any other; it is detected by the
-Spring Boot plugin or parent in `pom.xml` / `build.gradle(.kts)`.
+Spring Boot applications (Maven or Gradle) are built by `builder-java`. Add the
+repository to `BUILD_TARGETS` like any other; it is detected by the Spring Boot
+plugin or parent in `pom.xml` / `build.gradle(.kts)`.
 
-- **Build once, run on any CPU.** The master builds the boot jar once. A jar is
-  platform independent, so the same signed package runs on amd64 and arm64
-  replicas.
+- **Build once, run on any CPU.** The boot jar is built once. A jar is platform
+  independent, so the same signed package runs on amd64 and arm64 replicas.
 - **Java version per project.** The master reads it from the project
   (`java.version`, `maven.compiler.release`, Gradle toolchains or
-  compatibility settings; default `JAVA_DEFAULT_VERSION`), downloads a matching
-  JDK, and builds with `./mvnw` (or Maven `MAVEN_VERSION` when no wrapper is
-  committed) or `./gradlew` (wrapper required). Tests are skipped
-  (`-DskipTests` / `-x test`); run them in CI.
-- **No Java in any image.** For every platform in `JAVA_DISTRIBUTIONS`
-  (default: Temurin on x64, Zulu on arm64) the master looks up the newest JRE
+  compatibility settings; default `JAVA_DEFAULT_VERSION`) and passes it with
+  the job. The builder downloads a matching, hash-verified JDK and builds with
+  `./mvnw` (or Maven `MAVEN_VERSION` when no wrapper is committed) or
+  `./gradlew` (wrapper required). Tests are skipped (`-DskipTests` /
+  `-x test`); run them in CI.
+- **No Java in any image.** For every platform in `REPLICA_PLATFORMS`, with the
+  vendor from `JAVA_DISTRIBUTIONS` (default: Temurin on x64, Zulu on arm64),
+  the master looks up the newest JRE
   of that version from the vendor's API and writes its URL, SHA-256 and size
   into the signed manifest. A replica downloads the JRE for its own platform,
   rejects it unless the hash matches, caches it, and starts the jar on it.
@@ -170,6 +223,26 @@ Spring Boot plugin or parent in `pom.xml` / `build.gradle(.kts)`.
 The package contains just the boot jar. Multi-module builds must produce
 exactly one runnable jar in `target/` or `build/libs/` at the repository root.
 
+### Go and Rust services
+
+Go (`go.mod`) and Rust (`Cargo.toml`) services are built by `builder-go` and
+`builder-rust` into a single binary that replicas run as `./app` behind
+OpenResty. The service must listen on `127.0.0.1:$PORT` (`HOST=127.0.0.1` is
+set too); use `HEALTH_PATH` on the replica for an HTTP readiness check.
+
+- **Go:** builds the `main` package at the module root, or the only directory
+  under `cmd/`, with `CGO_ENABLED=0`. One Go builder cross-compiles a static
+  binary for every platform in `REPLICA_PLATFORMS`. A newer Go version
+  required by `go.mod` is fetched automatically (`GOTOOLCHAIN=auto`, checksum
+  verified).
+- **Rust:** builds the package's binary (or its only `[[bin]]`) with
+  `cargo build --release`, adding `--locked` when `Cargo.lock` is committed.
+  Rust is built natively, so run a `builder-rust` on each replica
+  architecture. Workspaces are not supported yet. `rust-toolchain.toml` is
+  honored.
+- **Assets:** `public/`, `static/`, `templates/`, `web/` and `assets/`
+  directories are shipped next to the binary when present.
+
 ### Published images
 
 GitHub Actions (`.github/workflows/docker.yml`) tests and builds every push
@@ -179,13 +252,18 @@ All images are published to `themodcrafttmc/nexcore`, told apart by tag prefix:
 
 | Tags | Role |
 | --- | --- |
-| `master-X.Y.Z`, `master-X.Y`, `master-latest` | Go master: webhooks, Bun builds, package registry |
+| `master-X.Y.Z`, `master-X.Y`, `master-latest` | Go master: webhooks, job queue, package registry, signing (distroless) |
+| `builder-node-X.Y.Z`, `builder-node-latest` | Builder for Node frameworks (Bun) |
+| `builder-java-X.Y.Z`, `builder-java-latest` | Builder for Spring Boot (JDK downloaded per job) |
+| `builder-go-X.Y.Z`, `builder-go-latest` | Builder for Go services (cross-compiles) |
+| `builder-rust-X.Y.Z`, `builder-rust-latest` | Builder for Rust services (native) |
 | `replica-X.Y.Z`, `replica-X.Y`, `replica-latest` | Go replica: serves signed packages (no build tools) |
 | `runner-X.Y.Z`, `runner-latest` | Legacy building runner, kept during migration |
 
-The master and replica stay separate images on purpose: the replica contains no
-git, compiler, Bun or package manager, so a compromised replica has no
-toolchain to work with. The legacy runner also keeps publishing the
+Roles stay separate images on purpose: the master runs no build code and has
+no toolchain, builders hold no secrets, and the replica contains no git,
+compiler, Bun or package manager, so a compromised container has as little as
+possible to work with. The legacy runner also keeps publishing the
 unprefixed `X.Y.Z` / `X.Y` / `latest` tags that existing deployments pull.
 
 `main` publishes `master-edge`, `replica-edge`, `runner-edge` and
@@ -194,9 +272,7 @@ unprefixed `X.Y.Z` / `X.Y` / `latest` tags that existing deployments pull.
 ### Set up
 
 ```sh
-docker build --target master  -t nexcore-master .
-docker build --target replica -t nexcore-replica .
-docker run --rm nexcore-master keygen   # or: go run ./core keygen
+docker run --rm themodcrafttmc/nexcore:master-latest keygen   # or: go run ./core keygen
 ```
 
 Master (one per installation):
@@ -205,10 +281,25 @@ Master (one per installation):
 docker run --name nexcore-master -p 8080:8080 -v nexcore-data:/var/lib/nexcore \
   -e MASTER_TOKEN='<replica-connection-secret>' \
   -e WEBHOOK_SECRET='<github-webhook-secret>' \
+  -e BUILDER_TOKEN='<builder-connection-secret>' \
   -e GITHUB_TOKEN='<github-token>' \
   -e RELEASE_SIGNING_KEY='<from keygen>' \
-  -e BUILD_TARGETS='owner/site@main,owner/docs@main' \
-  nexcore-master
+  -e BUILD_TARGETS='owner/site@main,owner/api@main' \
+  -e REPLICA_PLATFORMS='linux-x64,linux-arm64' \
+  themodcrafttmc/nexcore:master-latest
+```
+
+Builders (one or more per kind you build; Node and Rust on every replica
+architecture). They need only the master URL and `BUILDER_TOKEN`:
+
+```sh
+for kind in node java go rust; do
+  docker run -d --name nexcore-builder-$kind --restart unless-stopped \
+    -v nexcore-builder-$kind:/var/lib/nexcore-builder \
+    -e MASTER_URL='https://deploy.example.com' \
+    -e BUILDER_TOKEN='<builder-connection-secret>' \
+    themodcrafttmc/nexcore:builder-$kind-latest
+done
 ```
 
 Replica (any number, per target):
@@ -220,26 +311,37 @@ docker run --name nexcore-site -p 80:80 -v nexcore-site:/var/lib/nexcore-replica
   -e RELEASE_PUBLIC_KEY='<from keygen>' \
   -e GITHUB_REPOSITORY='owner/site' \
   -e GITHUB_BRANCH='main' \
-  nexcore-replica
+  themodcrafttmc/nexcore:replica-latest
 ```
 
-On startup the master builds every target that has no package yet; afterwards
-each push builds once. Pushes arriving during a build of the same target
-collapse into one follow-up build. `GET /health` shows each target's build
-state. A replica that is offline fetches the newest package when it reconnects.
+On startup the master releases every target that has no package yet;
+afterwards each push is released once. Pushes arriving during a release of the
+same target collapse into one follow-up. `GET /health` shows each target's
+state and jobs (including jobs waiting for a builder of some kind or platform)
+and the connected builders. A replica that is offline fetches the newest
+package when it reconnects. If no builder takes a job within twice
+`BUILD_TIMEOUT_MINUTES`, the release fails with a message naming the missing
+kind and platform.
 
 | Variable | Used by | Default | Purpose |
 | --- | --- | --- | --- |
 | `BUILD_TARGETS` | master | empty | `owner/repo[@branch]` list to build. Empty: relay deploy events only. |
-| `BUILD_CONCURRENCY` | master | `2` | Builds running in parallel (different targets). |
-| `BUILD_TIMEOUT_MINUTES` | master | `30` | Per-build time limit. |
-| `BUILD_ENV_*` | master | none | Passed to builds without the prefix, e.g. `BUILD_ENV_NEXT_PUBLIC_API=…`. |
-| `JAVA_DISTRIBUTIONS` | master | `linux-x64=temurin,linux-arm64=zulu` | Java vendor per replica platform; also which platforms Java packages support. |
+| `BUILDER_TOKEN` | master, builder | required with targets | Secret builders use to claim jobs. Distinct from all other secrets. |
+| `REPLICA_PLATFORMS` | master | `linux-x64,linux-arm64` | Platforms to build for. Native jobs need a builder of each. |
+| `BUILD_CONCURRENCY` | master | `4` | Releases in progress at once (different targets). |
+| `BUILD_TIMEOUT_MINUTES` | master | `30` | Per-job time limit; a release may wait twice as long for builders. |
+| `BUILD_ENV_*` | master | none | Sent with jobs to builders without the prefix, e.g. `BUILD_ENV_NEXT_PUBLIC_API=…`. |
+| `JAVA_DISTRIBUTIONS` | master, builder | `linux-x64=temurin,linux-arm64=zulu` | Java vendor per platform: JREs pinned by the master, JDKs used by builders. |
 | `JAVA_DEFAULT_VERSION` | master | `21` | Java version for projects that do not declare one. |
-| `MAVEN_VERSION` | master | `3.9.16` | Maven for projects without `mvnw`, verified against Maven Central's SHA-512. |
 | `RELEASE_SIGNING_KEY` | master | required with targets | Ed25519 private key (`keygen`). |
-| `RELEASE_RETENTION` | master | `5` | Packages kept per target. |
-| `DATA_DIR` | master | `/var/lib/nexcore` | Workspaces, Bun cache, and packages. Mount a volume. |
+| `RELEASE_RETENTION` | master | `5` | Releases kept per target. |
+| `DATA_DIR` | master | `/var/lib/nexcore` | Package registry and temporary sources. Mount a volume. |
+| `MASTER_URL` | builder | required | Where to claim jobs. |
+| `BUILDER_KINDS` | builder | set by the image | `node`, `java`, `go` and/or `rust`. |
+| `BUILDER_NAME` | builder | hostname | Shown on `/health` and in logs. |
+| `BUILDER_CACHE` | builder | `true` | Keep Bun, Maven, Gradle, Go and Cargo caches between jobs. `false` isolates every job. |
+| `MAVEN_VERSION` | builder | `3.9.16` | Maven for projects without `mvnw`, verified against Maven Central's SHA-512. |
+| `DATA_DIR` | builder | `/var/lib/nexcore-builder` | Job directories and caches. |
 | `RELEASE_PUBLIC_KEY` | replica | required | Public key printed by `keygen` and by the master on startup. |
 | `GITHUB_REPOSITORY` | replica | required | Which packages to serve, `owner/repo`. A label only: the replica never contacts GitHub. |
 | `GITHUB_BRANCH` | replica | `main` | Branch to serve. |
@@ -354,7 +456,8 @@ Use different values for `MASTER_TOKEN` and `WEBHOOK_SECRET`, store both as depl
 - `nextcli master` starts the webhook/event master.
 - `nextcli watch` performs an initial deploy, then uses master events or legacy polling according to `DEPLOY_MODE`.
 - `nextcli build` performs one deploy and exits the watcher path.
-- `nexcore master` / `nexcore replica` run the Go master and replica.
+- `nexcore master` / `nexcore builder` / `nexcore replica` run the Go master,
+  a builder and a replica.
 - `nexcore keygen` prints a release key pair; `nexcore pubkey` derives the
   public key from `RELEASE_SIGNING_KEY`.
 - Run the Go tests with `go test ./...` from the `core` directory; add
@@ -372,8 +475,9 @@ fixes; update the Dockerfile arguments explicitly when selecting a newer image.
 The runner pins npm 12.2.3, Corepack 0.36.0, pnpm 12.15.0 and Yarn Classic
 1.22.22 (kept for existing `yarn.lock` compatibility). npm 12.2.3 bundles the
 patched undici 6.29.1 and ip-address 10.7.5. `runtime-tools/` installs serve
-14.2.8 with compression 1.8.2 from a lockfile. The master image has no npm and
-builds with Bun; the replica image has no package manager at all.
+14.2.8 with compression 1.8.2 from a lockfile. The master image is distroless
+(no package manager or toolchain), `builder-node` builds with Bun and has no
+npm, and the replica image has no package manager at all.
 
 To refresh and check the tool dependencies using Node 24.22.1 or newer:
 

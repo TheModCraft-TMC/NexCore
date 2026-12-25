@@ -17,8 +17,9 @@ import (
 
 var releaseIDPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// Store keeps the last N signed packages per target on disk. It is the
-// "registry" replicas pull from.
+// Store keeps the last N signed releases per target on disk. Packages are
+// stored once by hash under blobs/ and shared between releases. It is the
+// registry replicas pull from.
 type Store struct {
 	dir       string
 	retention int
@@ -29,7 +30,7 @@ type Store struct {
 }
 
 func OpenStore(dir string, retention int) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o750); err != nil {
 		return nil, err
 	}
 	s := &Store{dir: dir, retention: retention, byID: map[string]SignedRelease{}, byTarget: map[string][]SignedRelease{}}
@@ -58,10 +59,12 @@ func OpenStore(dir string, retention int) (*Store, error) {
 	for key := range s.byTarget {
 		s.prune(key)
 	}
+	s.collectBlobs()
 	return s, nil
 }
 
-func (s *Store) ArtifactPath(id string) string { return filepath.Join(s.dir, id+".tar.gz") }
+// BlobPath is where the package with this SHA-256 is stored.
+func (s *Store) BlobPath(sha string) string    { return filepath.Join(s.dir, "blobs", sha+".tar.gz") }
 func (s *Store) metadataPath(id string) string { return filepath.Join(s.dir, id+".json") }
 
 // IncomingPath returns a temporary file path inside the store directory, so
@@ -70,6 +73,14 @@ func (s *Store) IncomingPath() string {
 	b := make([]byte, 8)
 	rand.Read(b)
 	return filepath.Join(s.dir, ".incoming-"+hex.EncodeToString(b))
+}
+
+func decodeManifest(release *SignedRelease) error {
+	raw, err := base64.StdEncoding.DecodeString(release.Manifest)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, &release.Parsed)
 }
 
 func (s *Store) readMetadata(id string) (SignedRelease, error) {
@@ -81,18 +92,16 @@ func (s *Store) readMetadata(id string) (SignedRelease, error) {
 	if err := json.Unmarshal(raw, &release); err != nil {
 		return SignedRelease{}, err
 	}
-	manifestBytes, err := base64.StdEncoding.DecodeString(release.Manifest)
-	if err != nil {
-		return SignedRelease{}, err
-	}
-	if err := json.Unmarshal(manifestBytes, &release.Parsed); err != nil {
-		return SignedRelease{}, err
-	}
-	if release.Parsed.SHA256 != id || release.ID != id {
+	if release.ID != id {
 		return SignedRelease{}, fmt.Errorf("metadata does not match its file name")
 	}
-	if _, err := os.Stat(s.ArtifactPath(id)); err != nil {
-		return SignedRelease{}, err
+	if err := decodeManifest(&release); err != nil || release.Parsed.Format != ReleaseFormat {
+		return SignedRelease{}, fmt.Errorf("unsupported release metadata")
+	}
+	for _, a := range release.Parsed.Artifacts {
+		if _, err := os.Stat(s.BlobPath(a.SHA256)); err != nil {
+			return SignedRelease{}, err
+		}
 	}
 	return release, nil
 }
@@ -111,30 +120,59 @@ func (s *Store) prune(key string) {
 		old := list[0]
 		list = list[1:]
 		delete(s.byID, old.ID)
-		os.Remove(s.ArtifactPath(old.ID))
 		os.Remove(s.metadataPath(old.ID))
 	}
 	s.byTarget[key] = list
 }
 
-// Add moves a finished package from incoming into the store.
-func (s *Store) Add(release SignedRelease, incoming string) error {
+// collectBlobs deletes packages no retained release refers to.
+func (s *Store) collectBlobs() {
+	used := map[string]bool{}
+	for _, release := range s.byID {
+		for _, a := range release.Parsed.Artifacts {
+			used[a.SHA256] = true
+		}
+	}
+	entries, _ := os.ReadDir(filepath.Join(s.dir, "blobs"))
+	for _, entry := range entries {
+		if sha, ok := strings.CutSuffix(entry.Name(), ".tar.gz"); !ok || !used[sha] {
+			os.Remove(filepath.Join(s.dir, "blobs", entry.Name()))
+		}
+	}
+}
+
+// Add stores a signed release. incoming maps each artifact's SHA-256 to the
+// file holding it; the files are moved into the store.
+func (s *Store) Add(release SignedRelease, incoming map[string]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer func() {
+		for _, file := range incoming {
+			os.Remove(file)
+		}
+	}()
 	if _, exists := s.byID[release.ID]; exists {
-		os.Remove(incoming)
 		return nil
 	}
-	if err := os.Rename(incoming, s.ArtifactPath(release.ID)); err != nil {
-		return err
+	for _, a := range release.Parsed.Artifacts {
+		if exists(s.BlobPath(a.SHA256)) {
+			continue
+		}
+		file, ok := incoming[a.SHA256]
+		if !ok {
+			return fmt.Errorf("package %s missing", a.SHA256[:12])
+		}
+		if err := os.Rename(file, s.BlobPath(a.SHA256)); err != nil {
+			return err
+		}
 	}
 	raw, _ := json.Marshal(release)
 	if err := os.WriteFile(s.metadataPath(release.ID), raw, 0o640); err != nil {
-		os.Remove(s.ArtifactPath(release.ID))
 		return err
 	}
 	s.index(release)
 	s.prune(Target{release.Parsed.Repository, release.Parsed.Branch}.Key())
+	s.collectBlobs()
 	return nil
 }
 
