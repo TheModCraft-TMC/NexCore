@@ -27,7 +27,7 @@ CMD ["node", "/app/cli/index.js", "master"]
 # Local deployment runner.
 # OpenResty 1.31.9.1 includes the NGINX 1.31.9 security fixes.
 # https://openresty.org/en/ann-1031009001.html
-FROM openresty/openresty:1.31.9.1-1-bookworm-fat AS runner
+FROM openresty/openresty:1.31.9.1-2-bookworm-fat AS runner
 
 # Set environment variables for pnpm
 ENV PNPM_HOME="/pnpm"
