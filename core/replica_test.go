@@ -38,35 +38,40 @@ func TestCheckRelease(t *testing.T) {
 	key, pub := testKeys(t)
 	cfg := &ReplicaConfig{PublicKey: pub, Target: Target{"owner/site", "main"}}
 	mk := func(edit func(*Manifest), signer ed25519.PrivateKey) SignedRelease {
-		m := NewManifest(cfg.Target, "0123456789abcdef", "vue", "137", strings.Repeat("a", 64), 10)
+		m := NewManifest(cfg.Target, "0123456789abcdef", "vue", map[string]Artifact{PlatformID(): {SHA256: strings.Repeat("a", 64), Size: 10, NodeModules: "137"}})
 		if edit != nil {
 			edit(&m)
 		}
 		r, _ := SignManifest(m, signer)
 		return r
 	}
-	if _, err := CheckRelease(mk(nil, key), cfg, nil, "137"); err != nil {
+	if _, _, err := CheckRelease(mk(nil, key), cfg, nil, "137"); err != nil {
 		t.Fatalf("valid release rejected: %v", err)
 	}
 	other, _ := testKeys(t)
 	cases := map[string]SignedRelease{
 		"signature is invalid": mk(nil, other),
 		"not owner/site@main":  mk(func(m *Manifest) { m.Repository = "owner/evil" }, key),
-		"built for linux-mips": mk(func(m *Manifest) { m.Platform = "linux-mips" }, key),
-		"unknown framework":    mk(func(m *Manifest) { m.Framework = "../../etc" }, key),
-		"module ABI":           mk(func(m *Manifest) { m.NodeModules = "1" }, key),
+		"no package for": mk(func(m *Manifest) {
+			m.Artifacts = map[string]Artifact{"linux-mips": {SHA256: strings.Repeat("a", 64), Size: 1}}
+		}, key),
+		"unknown framework": mk(func(m *Manifest) { m.Framework = "../../etc" }, key),
+		"module ABI": mk(func(m *Manifest) {
+			m.Artifacts = map[string]Artifact{PlatformID(): {SHA256: strings.Repeat("a", 64), Size: 10, NodeModules: "1"}}
+		}, key),
+		"invalid": mk(func(m *Manifest) { m.Artifacts = map[string]Artifact{PlatformID(): {SHA256: "short", Size: 10}} }, key),
 	}
 	for want, release := range cases {
-		if _, err := CheckRelease(release, cfg, nil, "137"); err == nil || !strings.Contains(err.Error(), want) {
+		if _, _, err := CheckRelease(release, cfg, nil, "137"); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: got %v", want, err)
 		}
 	}
-	if _, err := CheckRelease(mk(nil, key), cfg, &replicaState{Sequence: time.Now().Add(time.Hour).UnixMilli()}, "137"); err == nil {
+	if _, _, err := CheckRelease(mk(nil, key), cfg, &replicaState{Sequence: time.Now().Add(time.Hour).UnixMilli()}, "137"); err == nil {
 		t.Error("older release accepted")
 	}
 	swapped := mk(nil, key)
 	swapped.ID = strings.Repeat("b", 64)
-	if _, err := CheckRelease(swapped, cfg, nil, "137"); err == nil {
+	if _, _, err := CheckRelease(swapped, cfg, nil, "137"); err == nil {
 		t.Error("swapped id accepted")
 	}
 }
@@ -74,7 +79,7 @@ func TestCheckRelease(t *testing.T) {
 func TestDownloadVerified(t *testing.T) {
 	data := []byte("package bytes")
 	sum := sha256.Sum256(data)
-	m := Manifest{SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))}
+	m := Artifact{SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))}
 	file := filepath.Join(t.TempDir(), "p")
 	if err := DownloadVerified(bytes.NewReader(data), file, m); err != nil {
 		t.Fatal(err)
@@ -154,7 +159,7 @@ func TestPackExtractRoundTrip(t *testing.T) {
 func TestRenderNginxWithRealTemplates(t *testing.T) {
 	for _, fw := range Frameworks {
 		rt := fw.Runtime("/nonexistent", 3001)
-		conf, err := RenderNginx("../cli/nginx", "../presets", fw.ID, "/data/r/www", 3001, rt.DiskCache)
+		conf, err := RenderNginx("../cli/nginx", "../presets", fw.NginxPreset(), "/data/r/www", 3001, rt.DiskCache)
 		if err != nil {
 			t.Fatalf("%s: %v", fw.ID, err)
 		}
@@ -212,8 +217,8 @@ func TestReplicaEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		release, _ := SignManifest(NewManifest(target, "c0ffee"+body, "vue", "", sha, size), key)
-		if err := store.Add(release, incoming); err != nil {
+		release, _ := SignManifest(NewManifest(target, "c0ffee"+body, "vue", oneArtifact(PlatformAny, sha, size)), key)
+		if err := store.Add(release, map[string]string{sha: incoming}); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(2 * time.Millisecond)
@@ -270,7 +275,7 @@ func TestReplicaEndToEnd(t *testing.T) {
 	// A tampered package on the master is refused and "two" keeps serving.
 	publish("three")
 	latest, _ := store.Latest(target)
-	os.WriteFile(store.ArtifactPath(latest.ID), []byte("tampered"), 0o640)
+	os.WriteFile(store.BlobPath(latest.Parsed.Artifacts[PlatformAny].SHA256), []byte("tampered"), 0o640)
 	if err := replica.Apply(context.Background()); err == nil {
 		t.Fatal("tampered package accepted")
 	}

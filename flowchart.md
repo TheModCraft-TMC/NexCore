@@ -4,13 +4,17 @@
 GitHub push
   → POST /webhooks/github on the Go master
   → verify HMAC-SHA256 signature + delivery ID
-  → queue a build for the matching BUILD_TARGET (parallel across targets,
-    collapsed per target)
-  → git fetch → bun install → bun run build → drop dev dependencies
-  → pack runtime output → Ed25519-sign manifest → store in the package registry
+  → BUILD_TARGET? resolve the branch head and fetch the source tarball (GitHub API)
+  → detect the framework (nothing is executed) and split into jobs:
+      static site / Java → one "any" job; Go → one job per platform (cross);
+      Node server / Rust → one job per platform on a builder of that platform
+  → builders long-poll POST /builders/claim (BUILDER_TOKEN), get a one-time
+    job token, download the source, build, upload the package
+  → all jobs done → sign one manifest with every platform's package → store
   → release event to replicas (SSE)
-  → replica: verify signature, target, platform, ABI, order → download →
-    verify SHA-256 → unpack safely → start on alternate port → reload OpenResty
+  → replica: verify signature, target, platform, ABI, order → download its
+    platform's package → verify SHA-256 → unpack safely → start on the
+    alternate port → reload OpenResty
 ```
 
 # Deployment control plane

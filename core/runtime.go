@@ -21,16 +21,15 @@ import (
 	"time"
 )
 
-const readyTimeout = 60 * time.Second
-
 // active is one running release: its SSR process (or built-in static server)
 // on one of the two alternating ports.
 type active struct {
-	id     string
-	port   int
-	cmd    *exec.Cmd
-	static *http.Server
-	exited chan struct{}
+	id       string
+	javaHome string
+	port     int
+	cmd      *exec.Cmd
+	static   *http.Server
+	exited   chan struct{}
 }
 
 // ReplicaRuntime swaps releases without downtime: the new release starts on
@@ -64,7 +63,7 @@ func (rt *ReplicaRuntime) CurrentID() string {
 	return rt.current.id
 }
 
-func (rt *ReplicaRuntime) Activate(id string, m Manifest) error {
+func (rt *ReplicaRuntime) Activate(id string, m Manifest, javaHome string) error {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 
@@ -76,6 +75,13 @@ func (rt *ReplicaRuntime) Activate(id string, m Manifest) error {
 		port = rt.cfg.Port + 1
 	}
 	runtime := fw.Runtime(app, port)
+	if len(runtime.Command) > 0 && runtime.Command[0] == "java" {
+		if javaHome == "" {
+			return fmt.Errorf("%s needs a Java runtime", fw.ID)
+		}
+		command := append([]string{filepath.Join(javaHome, "bin", "java")}, rt.cfg.JavaOpts...)
+		runtime.Command = append(command, runtime.Command[1:]...)
+	}
 
 	if err := buildWebRoot(app, www, runtime.Sync); err != nil {
 		return fmt.Errorf("preparing static files: %w", err)
@@ -84,11 +90,12 @@ func (rt *ReplicaRuntime) Activate(id string, m Manifest) error {
 	if err != nil {
 		return err
 	}
-	if err := waitReady(port, next.exited); err != nil {
+	next.javaHome = javaHome
+	if err := waitReady(port, next.exited, rt.cfg.HealthPath, rt.cfg.ReadyTimeout); err != nil {
 		next.stop()
 		return err
 	}
-	if err := rt.writeNginx(fw.ID, www, port, runtime.DiskCache); err != nil {
+	if err := rt.writeNginx(fw.NginxPreset(), www, port, runtime.DiskCache); err != nil {
 		next.stop()
 		return err
 	}
@@ -110,7 +117,26 @@ func (rt *ReplicaRuntime) Activate(id string, m Manifest) error {
 		}()
 	}
 	rt.pruneReleases(id, previous)
+	rt.pruneRuntimes(next, previous)
 	return nil
+}
+
+// pruneRuntimes removes cached Java runtimes no running release uses.
+func (rt *ReplicaRuntime) pruneRuntimes(current, previous *active) {
+	keep := map[string]bool{}
+	for _, a := range []*active{current, previous} {
+		if a != nil && a.javaHome != "" {
+			keep[filepath.Dir(a.javaHome)] = true
+		}
+	}
+	dir := filepath.Join(rt.cfg.DataDir, "runtimes")
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		if !keep[path] {
+			os.RemoveAll(path)
+		}
+	}
 }
 
 func (rt *ReplicaRuntime) pruneReleases(keep string, previous *active) {
@@ -233,7 +259,7 @@ func startServer(id, app string, port int, runtime Runtime) (*active, error) {
 	}
 
 	name := runtime.Command[0]
-	if strings.Contains(name, "/") {
+	if strings.Contains(name, "/") && !filepath.IsAbs(name) {
 		name = filepath.Join(app, name) // a binary shipped in the package
 		if !exists(name) {
 			return nil, fmt.Errorf("package has no %s", runtime.Command[0])
@@ -275,28 +301,45 @@ func (a *active) stop() {
 		syscall.Kill(-a.cmd.Process.Pid, syscall.SIGTERM)
 		select {
 		case <-a.exited:
-		case <-time.After(10 * time.Second):
+		case <-time.After(30 * time.Second):
 			syscall.Kill(-a.cmd.Process.Pid, syscall.SIGKILL)
 		}
 	}
 }
 
-func waitReady(port int, exited <-chan struct{}) error {
-	deadline := time.Now().Add(readyTimeout)
+// waitReady waits until the new server accepts TCP connections and, when
+// healthPath is set, answers it with a 2xx status.
+func waitReady(port int, exited <-chan struct{}, healthPath string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	client := &http.Client{Timeout: 2 * time.Second}
 	for time.Now().Before(deadline) {
 		select {
 		case <-exited:
-			return fmt.Errorf("app server exited before listening on :%d", port)
+			return fmt.Errorf("app server exited before becoming ready on :%d", port)
 		default:
 		}
 		if conn, err := net.DialTimeout("tcp", addr, 400*time.Millisecond); err == nil {
 			conn.Close()
-			return nil
+			if healthPath == "" {
+				return nil
+			}
+			if res, err := client.Get("http://" + addr + healthPath); err == nil {
+				res.Body.Close()
+				if res.StatusCode >= 200 && res.StatusCode < 300 {
+					return nil
+				}
+			}
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	return fmt.Errorf("app server did not listen on :%d within %s", port, readyTimeout)
+	if healthPath != "" {
+		return fmt.Errorf("app server on :%d did not answer %s with 2xx within %s", port, healthPath, timeout)
+	}
+	return fmt.Errorf("app server did not listen on :%d within %s", port, timeout)
 }
 
 // ─── OpenResty ────────────────────────────────────────────────────────────────

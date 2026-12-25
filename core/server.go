@@ -27,14 +27,14 @@ type Server struct {
 	deploys  *Hub // push events for legacy runners (nextcli watch)
 	releases *Hub // release events for replicas (nextcli replica)
 	store    *Store
-	builder  *Builder
+	builder  *Orchestrator
 
 	mu         sync.Mutex
 	deliveries map[string]time.Time
 	order      []string
 }
 
-func NewServer(cfg *Config, deploys, releases *Hub, store *Store, builder *Builder) *Server {
+func NewServer(cfg *Config, deploys, releases *Hub, store *Store, builder *Orchestrator) *Server {
 	return &Server{cfg: cfg, deploys: deploys, releases: releases, store: store, builder: builder, deliveries: map[string]time.Time{}}
 }
 
@@ -192,14 +192,19 @@ func (s *Server) downloadRelease(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "release not found"})
 		return
 	}
-	file, err := os.Open(s.store.ArtifactPath(id))
+	artifact, ok := release.Parsed.Artifacts[r.PathValue("platform")]
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "release has no package for this platform"})
+		return
+	}
+	file, err := os.Open(s.store.BlobPath(artifact.SHA256))
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "release not found"})
 		return
 	}
 	defer file.Close()
 	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Length", strconv.FormatInt(release.Parsed.Size, 10))
+	w.Header().Set("Content-Length", strconv.FormatInt(artifact.Size, 10))
 	w.Header().Set("Cache-Control", "no-store")
 	io.Copy(w, file)
 }
@@ -210,6 +215,7 @@ func (s *Server) Handler() http.Handler {
 		body := map[string]any{"ok": true, "clients": s.deploys.Count(), "replicas": s.releases.Count()}
 		if s.builder != nil {
 			body["builds"] = s.builder.Status()
+			body["builders"] = s.builder.dispatch.Builders()
 		}
 		writeJSON(w, http.StatusOK, body)
 	})
@@ -226,7 +232,10 @@ func (s *Server) Handler() http.Handler {
 		}
 	})
 	mux.HandleFunc("GET /releases/latest", s.latestRelease)
-	mux.HandleFunc("GET /releases/{id}/artifact", s.downloadRelease)
+	if s.builder != nil {
+		s.builder.dispatch.Routes(mux)
+	}
+	mux.HandleFunc("GET /releases/{id}/artifacts/{platform}", s.downloadRelease)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 	})
