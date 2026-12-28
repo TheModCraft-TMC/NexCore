@@ -244,22 +244,23 @@ func (o *Orchestrator) run(parent context.Context, t Target, st *targetState) (S
 	if err := os.MkdirAll(sources, 0o750); err != nil {
 		return SignedRelease{}, err
 	}
-	sourceFile := filepath.Join(sources, commit+".tar.gz")
-	defer os.Remove(sourceFile)
+	// Multiple branches may build the same commit with different environments.
+	// Keep each build's archive alive until its own builders have read it.
+	workspace, err := os.MkdirTemp(sources, ".build-")
+	if err != nil {
+		return SignedRelease{}, err
+	}
+	defer os.RemoveAll(workspace)
+	sourceFile := filepath.Join(workspace, commit+".tar.gz")
 	if err := o.FetchSource(ctx, t, commit, sourceFile); err != nil {
 		return SignedRelease{}, err
 	}
 
 	// Detect the framework from the source. Nothing in it is executed here.
-	inspect, err := os.MkdirTemp(sources, ".inspect-")
-	if err != nil {
-		return SignedRelease{}, err
-	}
-	defer os.RemoveAll(inspect)
-	if err := Extract(sourceFile, filepath.Join(inspect, "src")); err != nil {
+	if err := Extract(sourceFile, filepath.Join(workspace, "src")); err != nil {
 		return SignedRelease{}, fmt.Errorf("unpacking source: %w", err)
 	}
-	root, err := singleRoot(filepath.Join(inspect, "src"))
+	root, err := singleRoot(filepath.Join(workspace, "src"))
 	if err != nil {
 		return SignedRelease{}, err
 	}
@@ -270,7 +271,7 @@ func (o *Orchestrator) run(parent context.Context, t Target, st *targetState) (S
 	}
 	if added > 0 {
 		combined := sourceFile + ".combined"
-		if _, _, err := PackSource(filepath.Join(inspect, "src"), []string{filepath.Base(root)}, combined); err != nil {
+		if _, _, err := PackSource(filepath.Join(workspace, "src"), []string{filepath.Base(root)}, combined); err != nil {
 			os.Remove(combined)
 			return SignedRelease{}, err
 		}
@@ -287,7 +288,7 @@ func (o *Orchestrator) run(parent context.Context, t Target, st *targetState) (S
 	if fw.BuildKind() == "java" {
 		javaVersion = DetectJavaVersion(root, o.cfg.JavaDefault)
 	}
-	os.RemoveAll(inspect)
+	os.RemoveAll(filepath.Join(workspace, "src"))
 
 	// One job per platform, or a single platform-independent job.
 	portable, native := fw.JobPlan()
@@ -297,7 +298,7 @@ func (o *Orchestrator) run(parent context.Context, t Target, st *targetState) (S
 	}
 	base := JobSpec{
 		Repository: t.Repository, Branch: t.Branch, Commit: commit, Framework: fw.ID, Kind: fw.BuildKind(),
-		Native: native, JavaVersion: javaVersion, Env: o.cfg.BuildEnv, TimeoutSeconds: int(o.cfg.BuildTimeout.Seconds()),
+		Native: native, JavaVersion: javaVersion, Env: o.cfg.buildEnvFor(t), TimeoutSeconds: int(o.cfg.BuildTimeout.Seconds()),
 	}
 	var jobs []*job
 	for _, platform := range platforms {

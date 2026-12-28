@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/ed25519"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,16 +31,17 @@ type Config struct {
 
 	// Releases. Disabled when Targets is empty; the master then only relays
 	// deploy events to legacy runners. Builds run on external builders.
-	GitHubToken  string
-	BuilderToken string   // builders claim jobs with it
-	Platforms    []string // replica platforms to build for
-	SigningKey   ed25519.PrivateKey
-	Targets      map[string]Target
-	Concurrency  int
-	BuildTimeout time.Duration
-	BuildEnv     []string // BUILD_ENV_FOO=bar is passed to builds as FOO=bar
-	DataDir      string
-	Retention    int
+	GitHubToken    string
+	BuilderToken   string   // builders claim jobs with it
+	Platforms      []string // replica platforms to build for
+	SigningKey     ed25519.PrivateKey
+	Targets        map[string]Target
+	Concurrency    int
+	BuildTimeout   time.Duration
+	BuildEnv       []string // BUILD_ENV_FOO=bar is passed to builds as FOO=bar
+	TargetBuildEnv map[string]map[string]string
+	DataDir        string
+	Retention      int
 
 	// Java builds.
 	JavaDefault       int               // when the project does not declare a version
@@ -203,8 +206,53 @@ func LoadConfig() (*Config, error) {
 			cfg.BuildEnv = append(cfg.BuildEnv, strings.TrimPrefix(name, "BUILD_ENV_")+"="+value)
 		}
 	}
+	if cfg.TargetBuildEnv, err = parseTargetBuildEnv(os.Getenv("TARGET_BUILD_ENV"), cfg.Targets); err != nil {
+		return nil, err
+	}
 	cfg.DataDir = filepath.Clean(cfg.DataDir)
 	return cfg, nil
+}
+
+var buildEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func parseTargetBuildEnv(raw string, targets map[string]Target) (map[string]map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var byTarget map[string]map[string]string
+	if err := json.Unmarshal([]byte(raw), &byTarget); err != nil || byTarget == nil {
+		return nil, fmt.Errorf("TARGET_BUILD_ENV must be a JSON object of target keys and environment variables")
+	}
+	for target, overrides := range byTarget {
+		if _, ok := targets[target]; !ok {
+			return nil, fmt.Errorf("TARGET_BUILD_ENV contains a target outside BUILD_TARGETS")
+		}
+		for name, value := range overrides {
+			if !buildEnvName.MatchString(name) || strings.ContainsRune(value, 0) {
+				return nil, fmt.Errorf("TARGET_BUILD_ENV contains an invalid environment entry")
+			}
+		}
+	}
+	return byTarget, nil
+}
+
+func (cfg *Config) buildEnvFor(target Target) []string {
+	overrides := cfg.TargetBuildEnv[target.Key()]
+	if len(overrides) == 0 {
+		return cfg.BuildEnv
+	}
+	env := make(map[string]string, len(cfg.BuildEnv)+len(overrides))
+	for _, entry := range cfg.BuildEnv {
+		name, value, _ := strings.Cut(entry, "=")
+		env[name] = value
+	}
+	maps.Copy(env, overrides)
+
+	result := make([]string, 0, len(env))
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		result = append(result, name+"="+env[name])
+	}
+	return result
 }
 
 func NormalizeRepository(value string) string {

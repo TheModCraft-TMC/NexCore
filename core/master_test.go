@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -309,4 +310,24 @@ func TestHTTPFlow(t *testing.T) {
 
 func oneArtifact(platform, sha string, size int64) map[string]Artifact {
 	return map[string]Artifact{platform: {SHA256: sha, Size: size}}
+}
+
+func TestTargetBuildEnv(t *testing.T) {
+	dev := Target{"owner/site", "dev"}
+	prod := Target{"owner/site", "main"}
+	targets := map[string]Target{dev.Key(): dev, prod.Key(): prod}
+	overrides, err := parseTargetBuildEnv(`{"owner/site@dev":{"TMC_SITE_ORIGIN":"https://beta.example","EXTRA":""}}`, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{BuildEnv: []string{"TMC_SITE_ORIGIN=https://example", "SHARED=value"}, TargetBuildEnv: overrides}
+	if got := fmt.Sprint(cfg.buildEnvFor(dev)); got != "[EXTRA= SHARED=value TMC_SITE_ORIGIN=https://beta.example]" {
+		t.Fatalf("unexpected dev environment: %s", got)
+	}
+	if got := fmt.Sprint(cfg.buildEnvFor(prod)); got != "[TMC_SITE_ORIGIN=https://example SHARED=value]" {
+		t.Fatalf("unexpected production environment: %s", got)
+	}
+	if _, err := parseTargetBuildEnv(`{"owner/site@other":{"X":"value"}}`, targets); err == nil {
+		t.Fatal("expected an unregistered target to be refused")
+	}
 }
