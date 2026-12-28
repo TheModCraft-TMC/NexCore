@@ -172,6 +172,9 @@ func TestRenderNginxWithRealTemplates(t *testing.T) {
 		if rt.DiskCache != strings.Contains(conf, "body_filter_by_lua_block") {
 			t.Errorf("%s: lua block mismatch", fw.ID)
 		}
+		if rt.DiskCache != strings.Contains(conf, `proxy_set_header Accept-Encoding "";`) {
+			t.Errorf("%s: upstream compression should be disabled only when caching HTML", fw.ID)
+		}
 	}
 }
 

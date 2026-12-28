@@ -10,12 +10,15 @@
 
 local status  = ngx.status
 local ct      = ngx.header["Content-Type"] or ""
+local encoding = ngx.header["Content-Encoding"]
 local uri     = ngx.var.uri
 local args    = ngx.var.args or ""
 
--- Only cache: HTML responses, 2xx status, non-API routes, no query string
+-- Cached files are served as plain HTML without the upstream Content-Encoding.
+-- Skip encoded responses even if a framework ignores the identity request.
 if not (
     ct:find("text/html")  ~= nil  and
+    (encoding == nil or (type(encoding) == "string" and encoding:lower() == "identity")) and
     status >= 200         and
     status <  300         and
     uri:sub(1, 5)         ~= "/api/"  and
