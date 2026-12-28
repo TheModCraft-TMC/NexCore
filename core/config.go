@@ -14,13 +14,20 @@ import (
 	"time"
 )
 
-// Target is one repository branch the master builds and publishes.
+// Target is one repository branch, or one module of it, that the master builds
+// and publishes.
 type Target struct {
 	Repository string // owner/repo, lower case
 	Branch     string
+	Module     string // directory of a Maven or Gradle module; empty: the whole repository
 }
 
-func (t Target) Key() string { return t.Repository + "@" + t.Branch }
+func (t Target) Key() string {
+	if t.Module == "" {
+		return t.Repository + "@" + t.Branch
+	}
+	return t.Repository + "@" + t.Branch + "#" + t.Module
+}
 
 type Config struct {
 	Port          int
@@ -109,15 +116,16 @@ func envInt(name string, fallback int) (int, error) {
 func ParseTargets(raw string) (map[string]Target, error) {
 	targets := map[string]Target{}
 	for _, item := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' }) {
-		repo, branch, found := strings.Cut(item, "@")
+		source, module, hasModule := strings.Cut(item, "#")
+		repo, branch, found := strings.Cut(source, "@")
 		if !found || branch == "" {
 			branch = "main"
 		}
 		repository := NormalizeRepository(repo)
-		if repository == "" || !ValidBranch(branch) {
-			return nil, fmt.Errorf("BUILD_TARGETS: %q is not owner/repo[@branch]", item)
+		if repository == "" || !ValidBranch(branch) || (hasModule && !ValidModule(module)) {
+			return nil, fmt.Errorf("BUILD_TARGETS: %q is not owner/repo[@branch][#module]", item)
 		}
-		t := Target{Repository: repository, Branch: branch}
+		t := Target{Repository: repository, Branch: branch, Module: module}
 		targets[t.Key()] = t
 	}
 	return targets, nil
@@ -286,7 +294,13 @@ func BranchFromRef(ref string) string {
 var (
 	repositoryPattern = regexp.MustCompile(`^[a-z0-9._-]+/[a-z0-9._-]+$`)
 	branchPattern     = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+	modulePattern     = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$`)
 )
+
+// ValidModule accepts a module directory relative to the repository root. No
+// part may start with a dot or a dash, so it can neither leave the repository
+// nor be read as a build tool option.
+func ValidModule(module string) bool { return modulePattern.MatchString(module) }
 
 func ValidBranch(branch string) bool {
 	return branchPattern.MatchString(branch) && !strings.Contains(branch, "..") && !strings.HasPrefix(branch, "-")

@@ -36,7 +36,7 @@ func testKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey) {
 
 func TestCheckRelease(t *testing.T) {
 	key, pub := testKeys(t)
-	cfg := &ReplicaConfig{PublicKey: pub, Target: Target{"owner/site", "main"}}
+	cfg := &ReplicaConfig{PublicKey: pub, Target: Target{Repository: "owner/site", Branch: "main"}}
 	mk := func(edit func(*Manifest), signer ed25519.PrivateKey) SignedRelease {
 		m := NewManifest(cfg.Target, "0123456789abcdef", "vue", map[string]Artifact{PlatformID(): {SHA256: strings.Repeat("a", 64), Size: 10, NodeModules: "137"}})
 		if edit != nil {
@@ -202,7 +202,7 @@ func TestReplicaEndToEnd(t *testing.T) {
 	key, pub := testKeys(t)
 	dataDir := t.TempDir()
 	storeDir := t.TempDir()
-	target := Target{"owner/site", "main"}
+	target := Target{Repository: "owner/site", Branch: "main"}
 
 	fake := filepath.Join(t.TempDir(), "openresty")
 	os.WriteFile(fake, []byte("#!/bin/sh\nif [ \"$1\" = \"-t\" ]; then exit 0; fi\ntrap '' HUP\nwhile true; do sleep 1; done\n"), 0o755)

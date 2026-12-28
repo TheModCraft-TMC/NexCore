@@ -75,11 +75,16 @@ func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {
 func targetFromQuery(w http.ResponseWriter, r *http.Request) (Target, bool) {
 	repository := NormalizeRepository(r.URL.Query().Get("repository"))
 	branch := strings.TrimSpace(r.URL.Query().Get("branch"))
+	module := strings.TrimSpace(r.URL.Query().Get("module"))
 	if repository == "" || !ValidBranch(branch) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repository and branch are required"})
 		return Target{}, false
 	}
-	return Target{repository, branch}, true
+	if module != "" && !ValidModule(module) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "module is invalid"})
+		return Target{}, false
+	}
+	return Target{repository, branch, module}, true
 }
 
 func (s *Server) seenDelivery(id string) bool {
@@ -142,7 +147,7 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
 		return
 	}
-	t := Target{NormalizeRepository(payload.Repository.FullName), BranchFromRef(payload.Ref)}
+	t := Target{Repository: NormalizeRepository(payload.Repository.FullName), Branch: BranchFromRef(payload.Ref)}
 	skip := payload.Deleted || (payload.HeadCommit != nil && strings.Contains(payload.HeadCommit.Message, "[skip nexcore]"))
 	if t.Repository == "" || t.Branch == "" || skip {
 		writeJSON(w, http.StatusAccepted, map[string]any{"accepted": false, "reason": "push ignored"})
@@ -161,7 +166,7 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	event, notified := s.deploys.Publish(t, map[string]any{
 		"delivery": delivery, "commit": commit, "timestamp": time.Now().UTC().Format(time.RFC3339),
 	})
-	building := s.builder != nil && s.builder.Request(t, "push "+delivery)
+	building := s.builder != nil && s.builder.RequestPush(t, "push "+delivery)
 	log.Printf("[master] push %s -> %d runner(s), build=%v", t.Key(), notified, building)
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "notified": notified, "eventId": event.ID, "building": building})
 }

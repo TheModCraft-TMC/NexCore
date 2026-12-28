@@ -66,7 +66,7 @@ func TestSignVerifyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release, err := SignManifest(NewManifest(Target{"o/r", "main"}, "abc", "vue", oneArtifact(PlatformAny, strings.Repeat("a", 64), 10)), key)
+	release, err := SignManifest(NewManifest(Target{Repository: "o/r", Branch: "main"}, "abc", "vue", oneArtifact(PlatformAny, strings.Repeat("a", 64), 10)), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func signedFixture(t *testing.T, dir string) (SignedRelease, string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release, err := SignManifest(NewManifest(Target{"owner/site", "main"}, "0123456789abcdef", "vue", oneArtifact(PlatformAny, sha, size)), key)
+	release, err := SignManifest(NewManifest(Target{Repository: "owner/site", Branch: "main"}, "0123456789abcdef", "vue", oneArtifact(PlatformAny, sha, size)), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestStoreRetentionAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	latest, ok := reopened.Latest(Target{"owner/site", "main"})
+	latest, ok := reopened.Latest(Target{Repository: "owner/site", Branch: "main"})
 	if !ok || latest.ID != ids[2] {
 		t.Fatalf("latest after reload = %v", latest.ID)
 	}
@@ -250,7 +250,7 @@ func TestHTTPFlow(t *testing.T) {
 	}
 	release, incoming, _ := signedFixture(t, dir)
 	store.Add(release, map[string]string{release.Parsed.Artifacts[PlatformAny].SHA256: incoming})
-	releases.Publish(Target{"owner/site", "main"}, map[string]any{"release": release.ID})
+	releases.Publish(Target{Repository: "owner/site", Branch: "main"}, map[string]any{"release": release.ID})
 	reader := bufio.NewReader(stream.Body)
 	for {
 		line, err := reader.ReadString('\n')
@@ -313,8 +313,8 @@ func oneArtifact(platform, sha string, size int64) map[string]Artifact {
 }
 
 func TestTargetBuildEnv(t *testing.T) {
-	dev := Target{"owner/site", "dev"}
-	prod := Target{"owner/site", "main"}
+	dev := Target{Repository: "owner/site", Branch: "dev"}
+	prod := Target{Repository: "owner/site", Branch: "main"}
 	targets := map[string]Target{dev.Key(): dev, prod.Key(): prod}
 	overrides, err := parseTargetBuildEnv(`{"owner/site@dev":{"TMC_SITE_ORIGIN":"https://beta.example","EXTRA":""}}`, targets)
 	if err != nil {

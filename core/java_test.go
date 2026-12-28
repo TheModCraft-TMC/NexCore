@@ -170,7 +170,7 @@ func TestResolveAndEnsureJava(t *testing.T) {
 
 func TestCheckJVMRelease(t *testing.T) {
 	key, pub := testKeys(t)
-	cfg := &ReplicaConfig{PublicKey: pub, Target: Target{"owner/api", "main"}}
+	cfg := &ReplicaConfig{PublicKey: pub, Target: Target{Repository: "owner/api", Branch: "main"}}
 	pkg := JavaPackage{Vendor: "zulu", Name: "jre", URL: "https://cdn.example/jre.tar.gz", SHA256: strings.Repeat("c", 64), Size: 10}
 	sign := func(runtime *RuntimeSpec) SignedRelease {
 		m := NewManifest(cfg.Target, "abc", "spring-maven", oneArtifact(PlatformAny, strings.Repeat("a", 64), 10))
@@ -203,7 +203,7 @@ func TestReplicaRunsJavaRelease(t *testing.T) {
 	useVendorServer(t, vendor)
 
 	key, pub := testKeys(t)
-	target := Target{"owner/api", "main"}
+	target := Target{Repository: "owner/api", Branch: "main"}
 	store, _ := OpenStore(t.TempDir(), 3)
 	releases := NewHub("release", 0)
 	master := httptest.NewServer(NewServer(&Config{MasterToken: "tok", WebhookSecret: "s", MaxBodyBytes: 1 << 20}, NewHub("deploy", 1), releases, store, nil).Handler())

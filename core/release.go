@@ -44,6 +44,7 @@ type Manifest struct {
 	Format     string `json:"format"`
 	Repository string `json:"repository"`
 	Branch     string `json:"branch"`
+	Module     string `json:"module,omitempty"`
 	Commit     string `json:"commit"`
 	Framework  string `json:"framework"`
 	Sequence   int64  `json:"sequence"`
@@ -53,6 +54,9 @@ type Manifest struct {
 	// Runtime pins the Java runtime per replica platform (Java frameworks).
 	Runtime *RuntimeSpec `json:"runtime,omitempty"`
 }
+
+// Target is what the release was built from.
+func (m Manifest) Target() Target { return Target{m.Repository, m.Branch, m.Module} }
 
 // ArtifactFor returns the package a replica on platform should run.
 func (m Manifest) ArtifactFor(platform string) (Artifact, bool) {
@@ -182,6 +186,7 @@ func NewManifest(t Target, commit, framework string, artifacts map[string]Artifa
 		Format:     ReleaseFormat,
 		Repository: t.Repository,
 		Branch:     t.Branch,
+		Module:     t.Module,
 		Commit:     commit,
 		Framework:  framework,
 		Sequence:   now.UnixMilli(),

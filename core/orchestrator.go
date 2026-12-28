@@ -119,6 +119,18 @@ func (o *Orchestrator) Request(t Target, reason string) bool {
 	return true
 }
 
+// RequestPush schedules every target of the pushed repository and branch: the
+// whole repository and each of its modules. It reports false when there is none.
+func (o *Orchestrator) RequestPush(push Target, reason string) bool {
+	building := false
+	for _, t := range o.cfg.Targets {
+		if t.Repository == push.Repository && t.Branch == push.Branch {
+			building = o.Request(t, reason) || building
+		}
+	}
+	return building
+}
+
 func (o *Orchestrator) worker(ctx context.Context) {
 	for {
 		select {
@@ -284,6 +296,9 @@ func (o *Orchestrator) run(parent context.Context, t Target, st *targetState) (S
 	if fw == nil {
 		return SignedRelease{}, fmt.Errorf("no supported framework detected")
 	}
+	if t.Module != "" && fw.BuildKind() != "java" {
+		return SignedRelease{}, fmt.Errorf("modules are supported for Maven and Gradle projects, not %s", fw.ID)
+	}
 	javaVersion := 0
 	if fw.BuildKind() == "java" {
 		javaVersion = DetectJavaVersion(root, o.cfg.JavaDefault)
@@ -297,7 +312,7 @@ func (o *Orchestrator) run(parent context.Context, t Target, st *targetState) (S
 		platforms = []string{PlatformAny}
 	}
 	base := JobSpec{
-		Repository: t.Repository, Branch: t.Branch, Commit: commit, Framework: fw.ID, Kind: fw.BuildKind(),
+		Repository: t.Repository, Branch: t.Branch, Module: t.Module, Commit: commit, Framework: fw.ID, Kind: fw.BuildKind(),
 		Native: native, JavaVersion: javaVersion, Env: o.cfg.buildEnvFor(t), TimeoutSeconds: int(o.cfg.BuildTimeout.Seconds()),
 	}
 	var jobs []*job

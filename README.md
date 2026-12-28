@@ -270,8 +270,25 @@ plugin or parent in `pom.xml` / `build.gradle(.kts)`.
 - **Requests go straight to the app.** No SSR disk cache is used for Spring
   applications.
 
-The package contains just the boot jar. Multi-module builds must produce
-exactly one runnable jar in `target/` or `build/libs/` at the repository root.
+The package contains just the boot jar. Without a module, the build must
+produce exactly one runnable jar in `target/` or `build/libs/` at the
+repository root.
+
+**Several services in one repository.** Name each Maven or Gradle module as a
+target of its own: `owner/repo@branch#module`, where the module is its directory
+(`my-api` or `services/my-api`). A push builds every target of that branch, and
+each module has its own releases, history and `/health` entry.
+
+- The master needs `BUILD_TARGETS='owner/repo@main#my-api,owner/repo@main#web'`;
+  the replica that runs a module needs `GITHUB_MODULE=my-api`. A replica refuses
+  a release of another module.
+- The builder runs Maven with `-pl <module> -am` or the Gradle task
+  `:<module>:bootJar`, and expects one runnable jar in the module's `target/`
+  or `build/libs/`.
+- Framework and Java version are read from the root build file.
+- In `TARGET_BUILD_ENV`, use the full target key, including `#module`.
+- Update the master, builders and replicas together before using modules. A
+  master refuses packages from a builder that does not support them.
 
 ### Go and Rust services
 
@@ -376,7 +393,8 @@ kind and platform.
 
 | Variable | Used by | Default | Purpose |
 | --- | --- | --- | --- |
-| `BUILD_TARGETS` | master | empty | `owner/repo[@branch]` list to build. Empty: relay deploy events only. |
+| `BUILD_TARGETS` | master | empty | `owner/repo[@branch][#module]` list to build. Empty: relay deploy events only. |
+| `TARGET_BUILD_ENV` | master | empty | JSON of build variables per target, on top of `BUILD_ENV_*`: `{"owner/site@dev":{"SITE_ORIGIN":"https://beta.example"}}`. |
 | `BUILDER_TOKEN` | master, builder | required with targets | Secret builders use to claim jobs. Distinct from all other secrets. |
 | `REPLICA_PLATFORMS` | master | `linux-x64,linux-arm64` | Platforms to build for. Native jobs need a builder of each. |
 | `BUILD_CONCURRENCY` | master | `4` | Releases in progress at once (different targets). |
@@ -409,6 +427,7 @@ kind and platform.
 | `RELEASE_PUBLIC_KEY` | replica | required | Public key printed by `keygen` and by the master on startup. |
 | `GITHUB_REPOSITORY` | replica | required | Which packages to serve, `owner/repo`. A label only: the replica never contacts GitHub. |
 | `GITHUB_BRANCH` | replica | `main` | Branch to serve. |
+| `GITHUB_MODULE` | replica | unset | Maven or Gradle module to serve, as named after `#` in `BUILD_TARGETS`. |
 | `FRAMEWORK_PORT` | replica | `3000` | SSR servers alternate between this port and the next one. |
 | `HEALTH_PATH` | replica | unset | HTTP path that must return 2xx before traffic moves (e.g. `/actuator/health/readiness`); otherwise TCP. |
 | `READY_TIMEOUT_SECONDS` | replica | `120` | How long a new release may take to become ready. |
