@@ -111,7 +111,11 @@ func LoadReplicaConfig() (*ReplicaConfig, error) {
 	if repository == "" || !ValidBranch(branch) {
 		return nil, fmt.Errorf("GITHUB_REPOSITORY (owner/repo) and GITHUB_BRANCH are required")
 	}
-	cfg.Target = Target{repository, branch}
+	module := os.Getenv("GITHUB_MODULE")
+	if module != "" && !ValidModule(module) {
+		return nil, fmt.Errorf("GITHUB_MODULE must be a module directory like my-api or services/my-api")
+	}
+	cfg.Target = Target{repository, branch, module}
 	if cfg.Port, err = envInt("FRAMEWORK_PORT", 3000); err != nil {
 		return nil, err
 	}
@@ -146,8 +150,8 @@ func CheckRelease(r SignedRelease, cfg *ReplicaConfig, current *replicaState, no
 		return m, Artifact{}, err
 	}
 	switch {
-	case m.Repository != cfg.Target.Repository || m.Branch != cfg.Target.Branch:
-		return m, Artifact{}, fmt.Errorf("release is for %s@%s, not %s", m.Repository, m.Branch, cfg.Target.Key())
+	case m.Target() != cfg.Target:
+		return m, Artifact{}, fmt.Errorf("release is for %s, not %s", m.Target().Key(), cfg.Target.Key())
 	case FrameworkByID(m.Framework) == nil:
 		return m, Artifact{}, fmt.Errorf("release uses unknown framework %q", m.Framework)
 	// A replayed older release (compromised master or proxy) is refused; a
@@ -242,6 +246,9 @@ func (r *Replica) request(ctx context.Context, path string, query bool) (*http.R
 		q := u.Query()
 		q.Set("repository", r.cfg.Target.Repository)
 		q.Set("branch", r.cfg.Target.Branch)
+		if r.cfg.Target.Module != "" {
+			q.Set("module", r.cfg.Target.Module)
+		}
 		u.RawQuery = q.Encode()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)

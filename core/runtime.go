@@ -380,7 +380,7 @@ func RenderNginx(nginxDir, presetsDir, framework, www string, port int, diskCach
 		for i, line := range lines {
 			lines[i] = "        " + line
 		}
-		lua = "# ── Lua SSR cache writer (ssr_cache.lua) ──\n        body_filter_by_lua_block {\n" + strings.Join(lines, "\n") + "\n        }"
+		lua = "proxy_set_header Accept-Encoding \"\";\n        # ── Lua SSR cache writer (ssr_cache.lua) ──\n        body_filter_by_lua_block {\n" + strings.Join(lines, "\n") + "\n        }"
 	}
 	conf := strings.Replace(string(base), "__PRESET_BLOCK__", strings.TrimSpace(string(preset)), 1)
 	conf = strings.Replace(conf, "__LUA_BLOCK__", lua, 1)

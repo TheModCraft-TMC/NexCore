@@ -109,6 +109,7 @@ function buildLuaBlock() {
     const indented = lua.split("\n").map(line => `        ${line}`).join("\n");
 
     return `
+        proxy_set_header Accept-Encoding "";
         # ── Lua SSR cache writer (ssr_cache.lua) ─────────────────────────────
         body_filter_by_lua_block {
 ${indented}

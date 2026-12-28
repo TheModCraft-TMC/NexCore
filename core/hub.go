@@ -9,16 +9,20 @@ import (
 	"time"
 )
 
-// Event is broadcast to every subscriber of the same repository and branch.
+// Event is broadcast to every subscriber of the same target.
 type Event struct {
 	ID         int64          `json:"id"`
 	Repository string         `json:"repository"`
 	Branch     string         `json:"branch"`
+	Module     string         `json:"module,omitempty"`
 	Data       map[string]any `json:"-"`
 }
 
 func (e Event) payload() []byte {
 	data := map[string]any{"id": e.ID, "repository": e.Repository, "branch": e.Branch}
+	if e.Module != "" {
+		data["module"] = e.Module
+	}
 	for k, v := range e.Data {
 		data[k] = v
 	}
@@ -58,7 +62,7 @@ func (h *Hub) Count() int {
 func (h *Hub) Publish(t Target, data map[string]any) (Event, int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	event := Event{ID: h.nextID, Repository: t.Repository, Branch: t.Branch, Data: data}
+	event := Event{ID: h.nextID, Repository: t.Repository, Branch: t.Branch, Module: t.Module, Data: data}
 	h.nextID++
 	if h.historySize > 0 {
 		h.history = append(h.history, event)
@@ -96,7 +100,7 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, t Target) {
 	var replay []Event
 	if last, err := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64); err == nil {
 		for _, event := range h.history {
-			if event.ID > last && event.Repository == t.Repository && event.Branch == t.Branch {
+			if event.ID > last && (Target{event.Repository, event.Branch, event.Module}) == t {
 				replay = append(replay, event)
 			}
 		}

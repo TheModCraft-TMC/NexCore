@@ -27,6 +27,7 @@ type JobSpec struct {
 	Token      string `json:"token"`
 	Repository string `json:"repository"`
 	Branch     string `json:"branch"`
+	Module     string `json:"module,omitempty"`
 	Commit     string `json:"commit"`
 	Framework  string `json:"framework"`
 	Kind       string `json:"kind"`
@@ -38,6 +39,8 @@ type JobSpec struct {
 	Env            []string `json:"env,omitempty"`
 	TimeoutSeconds int      `json:"timeoutSeconds"`
 }
+
+func (s JobSpec) target() Target { return Target{s.Repository, s.Branch, s.Module} }
 
 type jobOutcome struct {
 	file     string
@@ -209,7 +212,7 @@ func (d *Dispatcher) claim(b BuilderInfo, wait time.Duration, done <-chan struct
 				j.deadline = time.Now().Add(time.Duration(j.spec.TimeoutSeconds)*time.Second + 2*time.Minute)
 				spec := j.spec
 				d.mu.Unlock()
-				log.Printf("[dispatch] %s %s@%s for %s -> builder %s", spec.Kind, spec.Repository, spec.Branch, spec.Platform, b.Name)
+				log.Printf("[dispatch] %s %s for %s -> builder %s", spec.Kind, spec.target().Key(), spec.Platform, b.Name)
 				return &spec
 			}
 		}
@@ -322,9 +325,17 @@ func (d *Dispatcher) handleResult(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "job is no longer assigned"})
 		return
 	}
+	// A builder that predates modules would package something else.
+	if r.Header.Get("X-Nexcore-Module") != j.spec.Module {
+		d.finish(j, jobOutcome{err: fmt.Errorf("builder %s does not support modules; update it", j.builder)})
+		d.mu.Unlock()
+		os.Remove(incoming)
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "result is not for the requested module"})
+		return
+	}
 	d.finish(j, jobOutcome{file: incoming, artifact: artifact})
 	d.mu.Unlock()
-	log.Printf("[dispatch] %s %s for %s done by %s (%.1f MB)", j.spec.Kind, j.spec.Repository, j.spec.Platform, j.builder, float64(n)/1e6)
+	log.Printf("[dispatch] %s %s for %s done by %s (%.1f MB)", j.spec.Kind, j.spec.target().Key(), j.spec.Platform, j.builder, float64(n)/1e6)
 	writeJSON(w, http.StatusOK, map[string]string{"sha256": artifact.SHA256})
 }
 
@@ -339,7 +350,7 @@ func (d *Dispatcher) handleFail(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&report)
 	if report.Log != "" {
-		log.Printf("[dispatch] %s %s for %s failed on %s; last output:\n%s", j.spec.Kind, j.spec.Repository, j.spec.Platform, j.builder, report.Log)
+		log.Printf("[dispatch] %s %s for %s failed on %s; last output:\n%s", j.spec.Kind, j.spec.target().Key(), j.spec.Platform, j.builder, report.Log)
 	}
 	d.mu.Lock()
 	d.finish(j, jobOutcome{err: fmt.Errorf("%s build for %s failed on builder %s: %s", j.spec.Kind, j.spec.Platform, j.builder, truncate(report.Error, 500))})

@@ -281,7 +281,7 @@ are built with Maven `MAVEN_VERSION`.
 | `release signature is invalid` | `RELEASE_PUBLIC_KEY` doesn't match the master's key | Copy the key the master prints on start. |
 | `release was built for linux-x64, this replica is linux-arm64` | Architecture mismatch | Run master and replicas on the same architecture. |
 | `release was built for Node module ABI …` | Node major mismatch (custom images) | Use the same Node major on both. |
-| `expected exactly one runnable jar in target` | Multi-module build or extra jars at the root | Produce a single boot jar in `target/` or `build/libs/`. |
+| `expected exactly one runnable jar in target` | Multi-module build or extra jars at the root | Name the module in `BUILD_TARGETS` (`owner/repo@main#module`), or produce a single boot jar in `target/` or `build/libs/`. |
 | `release pins no Java runtime for linux-…` | Replica platform missing from the master's `JAVA_DISTRIBUTIONS` | Add the platform on the master and rebuild. |
 | `… build produced no dist/standalone/server.js` (or similar) | Build output not where the preset expects it | Check the build locally; for Next.js see `output: "standalone"`. |
 | `app server exited before listening` | The app crashed on start, often a missing runtime variable | Check the `[app:3000]` log lines; add the variable to the replica. |

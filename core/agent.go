@@ -196,7 +196,7 @@ func (r *ringLog) String() string {
 func (a *BuildAgent) runJob(parent context.Context, spec JobSpec) {
 	logs := &ringLog{}
 	started := time.Now()
-	log.Printf("[builder] job %s: %s %s@%s %s for %s", spec.ID, spec.Framework, spec.Repository, spec.Branch, short(spec.Commit), spec.Platform)
+	log.Printf("[builder] job %s: %s %s %s for %s", spec.ID, spec.Framework, spec.target().Key(), short(spec.Commit), spec.Platform)
 	work := filepath.Join(a.cfg.DataDir, "jobs", spec.ID)
 	defer os.RemoveAll(work)
 
@@ -237,6 +237,9 @@ func (a *BuildAgent) runJob(parent context.Context, spec JobSpec) {
 	header := map[string]string{}
 	if nodeModules != "" {
 		header["X-Nexcore-Node-Modules"] = nodeModules
+	}
+	if spec.Module != "" {
+		header["X-Nexcore-Module"] = spec.Module
 	}
 	res, err := a.post(ctx, "/builders/jobs/"+spec.ID+"/result", spec.Token, "application/gzip", file, header)
 	if err != nil {
@@ -457,6 +460,9 @@ func (j *jobRunner) buildJava(ctx context.Context, fw *Framework) (string, []str
 		args := []string{"-B", "-ntp", "-Dmaven.repo.local=" + j.cache("m2"),
 			"-Daether.syncContext.named.factory=file-lock", "-Daether.syncContext.named.nameMapper=file-gav",
 			"clean", "package", "-DskipTests"}
+		if j.spec.Module != "" {
+			args = append(args, "-pl", j.spec.Module, "-am") // the module and what it depends on
+		}
 		if exists(filepath.Join(j.root, "mvnw")) {
 			err = j.run(ctx, j.root, env, "sh", append([]string{"./mvnw"}, args...)...)
 		} else {
@@ -468,21 +474,28 @@ func (j *jobRunner) buildJava(ctx context.Context, fw *Framework) (string, []str
 		}
 	case "spring-gradle":
 		dir = "build/libs"
+		task := "bootJar"
+		if j.spec.Module != "" {
+			task = ":" + strings.ReplaceAll(j.spec.Module, "/", ":") + ":bootJar"
+		}
 		if !exists(filepath.Join(j.root, "gradlew")) {
 			return "", nil, "", fmt.Errorf("Gradle projects must commit the Gradle wrapper (gradlew)")
 		}
-		err = j.run(ctx, j.root, env, "sh", "./gradlew", "clean", "bootJar", "-x", "test", "--no-daemon")
+		err = j.run(ctx, j.root, env, "sh", "./gradlew", "clean", task, "-x", "test", "--no-daemon")
 	default:
 		err = fmt.Errorf("no Java build for %s", fw.ID)
 	}
 	if err != nil {
 		return "", nil, "", err
 	}
-	jar, err := FindBootJar(j.root, dir)
+	// Packages are relative to the module, so replicas find the jar in the same
+	// place as for a single-module project.
+	root := filepath.Join(j.root, j.spec.Module)
+	jar, err := FindBootJar(root, dir)
 	if err != nil {
 		return "", nil, "", err
 	}
-	return j.root, []string{jar}, "", nil
+	return root, []string{jar}, "", nil
 }
 
 // assetDirs are shipped next to compiled binaries when present.

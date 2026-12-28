@@ -107,7 +107,7 @@ func (s *Store) readMetadata(id string) (SignedRelease, error) {
 }
 
 func (s *Store) index(release SignedRelease) {
-	key := Target{release.Parsed.Repository, release.Parsed.Branch}.Key()
+	key := release.Parsed.Target().Key()
 	s.byID[release.ID] = release
 	list := append(s.byTarget[key], release)
 	sort.Slice(list, func(i, j int) bool { return list[i].Parsed.Sequence < list[j].Parsed.Sequence })
@@ -171,7 +171,7 @@ func (s *Store) Add(release SignedRelease, incoming map[string]string) error {
 		return err
 	}
 	s.index(release)
-	s.prune(Target{release.Parsed.Repository, release.Parsed.Branch}.Key())
+	s.prune(release.Parsed.Target().Key())
 	s.collectBlobs()
 	return nil
 }

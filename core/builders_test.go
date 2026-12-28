@@ -243,7 +243,7 @@ func runBuildE2E(t *testing.T, repo string, kind string, platforms []string) (Ma
 	t.Cleanup(func() { githubAPI, httpClient = oldAPI, oldClient })
 
 	key, pub := testKeys(t)
-	target := Target{repo, "main"}
+	target := Target{Repository: repo, Branch: "main"}
 	dataDir := t.TempDir()
 	cfg := &Config{
 		MasterToken: "replica-token", WebhookSecret: "hook", MaxBodyBytes: 1 << 20, HistorySize: 10,
@@ -338,7 +338,7 @@ func TestMissingBuilderFailsClearly(t *testing.T) {
 	t.Cleanup(func() { githubAPI, httpClient = oldAPI, oldClient })
 
 	key, _ := testKeys(t)
-	target := Target{"owner/rsapi", "main"}
+	target := Target{Repository: "owner/rsapi", Branch: "main"}
 	cfg := &Config{GitHubToken: "gh-token", BuilderToken: "b", SigningKey: key,
 		Targets: map[string]Target{target.Key(): target}, Concurrency: 1, BuildTimeout: time.Second,
 		DataDir: t.TempDir(), Platforms: []string{"linux-x64"}}
