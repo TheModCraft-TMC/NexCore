@@ -175,6 +175,10 @@ func TestRenderNginxWithRealTemplates(t *testing.T) {
 		if rt.DiskCache != strings.Contains(conf, `proxy_set_header Accept-Encoding "";`) {
 			t.Errorf("%s: upstream compression should be disabled only when caching HTML", fw.ID)
 		}
+		// A replica behind a TLS-ending proxy keeps the scheme that proxy forwards; $scheme alone is always http.
+		if strings.Contains(conf, "X-Forwarded-Proto $scheme") || !strings.Contains(conf, "X-Forwarded-Proto $nexcore_forwarded_proto") {
+			t.Errorf("%s: X-Forwarded-Proto must keep the forwarded scheme", fw.ID)
+		}
 	}
 }
 
